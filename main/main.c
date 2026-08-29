@@ -1,0 +1,348 @@
+/* ================================================================
+ *  esp-macro — ESP32-S3 USB HID 键鼠 + 电脑远程控制
+ *
+ *  功能:
+ *    1. USB HID 键盘 + 鼠标（本地即插即用，服务器远程触发）
+ *    2. 远程控制：主板开机(PWR)/重启(RST) GPIO 光耦
+ *    3. 服务器远程键鼠 / OTA 升级 / WiFi 配置
+ *    4. 网络可靠性：WiFi 重连退避 + WS 心跳 + 看门狗强连
+ *  硬件: ESP32-S3 N16R8，GPIO 21=开机, GPIO 11=重启（光耦接主板电源跳线）
+ * ================================================================ */
+
+#include <stdio.h>
+#include <string.h>
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/event_groups.h"
+#include "driver/gpio.h"
+#include "esp_mac.h"
+#include "cJSON.h"
+
+#include "ws_client.h"
+#include "usb_hid.h"
+#include "ota_update.h"
+#include "provisioning.h"
+#include "tusb.h"
+
+static const char *TAG = "MACRO";
+
+#define WIFI_SSID       ""
+#define WIFI_PASS       ""
+#define RELAY_URI       "ws://192.168.1.100:8766/"   /* 局域网 relay 地址，改成你电脑的局域网 IP */
+#define RELAY_TOKEN     ""
+#define PWR_GPIO        GPIO_NUM_9    /* 主板开机：输出→光耦，拉高 1200ms 模拟长按 */
+#define RST_GPIO        GPIO_NUM_10   /* 主板重启：输出→光耦，拉高 300ms 模拟短按 */
+
+static EventGroupHandle_t wifi_event_group;
+#define WIFI_CONNECTED_BIT BIT0
+static volatile bool s_auth_fail = false;
+
+/* ── WiFi 重连退避（时间戳驱动，避免 esp_timer stop/start 竞态） ── */
+#define WIFI_RETRY_BASE_MS   1000
+#define WIFI_RETRY_MAX_MS    30000
+static int s_wifi_retry_ms = WIFI_RETRY_BASE_MS;
+static volatile uint32_t s_last_disconnect_ms = 0;
+static volatile bool s_need_reconnect = false;
+
+static void wifi_schedule_retry(void)
+{
+    s_wifi_retry_ms = (s_wifi_retry_ms * 2 > WIFI_RETRY_MAX_MS)
+                      ? WIFI_RETRY_MAX_MS : s_wifi_retry_ms * 2;
+    s_last_disconnect_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    s_need_reconnect = true;
+}
+
+static void wifi_event_handler(void *arg, esp_event_base_t base,
+                                int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        if (!provisioning_is_active()) esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *disconn = (wifi_event_sta_disconnected_t *)data;
+        xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
+        if (disconn->reason == WIFI_REASON_AUTH_FAIL) {
+            ESP_LOGE(TAG, "WiFi auth failure, retry will trigger provisioning");
+            s_auth_fail = true;
+            return;
+        }
+        ESP_LOGW(TAG, "WiFi disconnected (reason=%d), retry in %dms",
+                 disconn->reason, s_wifi_retry_ms);
+        wifi_schedule_retry();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)data;
+        ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+        xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
+        s_wifi_retry_ms = WIFI_RETRY_BASE_MS;
+        if (provisioning_is_active()) {
+            ESP_LOGW(TAG, "WiFi recovered during provisioning, rebooting...");
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            esp_restart();
+        }
+    }
+}
+
+static void wifi_rssi_task(void *arg)
+{
+    while (1) {
+        if (s_auth_fail && !provisioning_is_active()) {
+            s_auth_fail = false;
+            ESP_LOGW(TAG, "AUTH_FAIL detected, entering provisioning");
+            start_provisioning();
+        }
+        /* WiFi 退避重连：断连后等退避时间到再 connect */
+        uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        if (s_need_reconnect && !provisioning_is_active() &&
+            (uint32_t)(now_ms - s_last_disconnect_ms) >= (uint32_t)s_wifi_retry_ms) {
+            s_need_reconnect = false;
+            ESP_LOGW(TAG, "WiFi retry connect (backoff %dms)", s_wifi_retry_ms);
+            esp_wifi_connect();
+        }
+        /* 看门狗: 连接存活但长时间无任何接收(含心跳pong) → 强关触发重连 */
+        uint32_t last_rx = ws_client_get_last_rx_ms();
+        if (ws_client_is_connected() && ws_client_is_registered() &&
+            last_rx > 0 && (uint32_t)(now_ms - last_rx) > 25000) {
+            ESP_LOGE(TAG, "WS watchdog: no rx for %lums, forcing reconnect",
+                     (unsigned long)(now_ms - last_rx));
+            ws_client_force_close();
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+static void wifi_init(void)
+{
+    wifi_event_group = xEventGroupCreate();
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL, NULL));
+    wifi_config_t wifi_cfg = {0};
+    char ssid[33] = WIFI_SSID;
+    char pass[65] = WIFI_PASS;
+    nvs_handle_t nvs;
+    if (nvs_open("wifi", NVS_READONLY, &nvs) == ESP_OK) {
+        size_t len = sizeof(ssid);
+        nvs_get_str(nvs, "ssid", ssid, &len);
+        len = sizeof(pass);
+        nvs_get_str(nvs, "pass", pass, &len);
+        nvs_close(nvs);
+    }
+    strncpy((char *)wifi_cfg.sta.ssid, ssid, sizeof(wifi_cfg.sta.ssid));
+    strncpy((char *)wifi_cfg.sta.password, pass, sizeof(wifi_cfg.sta.password));
+    wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    esp_wifi_set_ps(WIFI_PS_NONE);
+}
+
+/* ── 主板开机/重启：拉高 300ms 模拟按键（单任务串行，防并发 GPIO 竞争） ── */
+static QueueHandle_t pwr_rst_queue = NULL;
+
+static void pwr_rst_task(void *arg)
+{
+    gpio_num_t pin;
+    while (1) {
+        if (xQueueReceive(pwr_rst_queue, &pin, portMAX_DELAY) != pdTRUE) continue;
+        gpio_set_level(pin, 1);
+        vTaskDelay(pdMS_TO_TICKS(pin == PWR_GPIO ? 1200 : 300));
+        gpio_set_level(pin, 0);
+    }
+}
+
+static void pwr_rst_trigger(gpio_num_t pin)
+{
+    if (!pwr_rst_queue) return;
+    if (xQueueSend(pwr_rst_queue, &pin, 0) != pdTRUE)
+        ESP_LOGW(TAG, "pwr_rst queue full, dropped pin %d", pin);
+}
+
+/* ── WS 消息处理 ── */
+#define MAX_WS_TEXT 1024
+static void on_text(const char *msg)
+{
+    if (!msg) return;
+    if (strlen(msg) > MAX_WS_TEXT) {
+        ESP_LOGW(TAG, "oversized ws msg (%d), dropped", (int)strlen(msg));
+        return;
+    }
+    cJSON *root = cJSON_Parse(msg);
+    if (!root) { ESP_LOGW(TAG, "bad json: %.60s", msg); return; }
+    cJSON *type = cJSON_GetObjectItem(root, "type");
+    const char *t = (type && type->valuestring) ? type->valuestring : "";
+
+    if (strcmp(t, "register_ack") == 0) {
+        ESP_LOGI(TAG, "Registered with server");
+    } else if (strcmp(t, "hid_key") == 0) {
+        cJSON *k = cJSON_GetObjectItem(root, "key");
+        if (k && k->valuestring)
+            usb_hid_press_name(k->valuestring);
+    } else if (strcmp(t, "hid_uac") == 0) {
+        usb_hid_uac_auth();
+    } else if (strcmp(t, "hid_mouse") == 0) {
+        cJSON *btn = cJSON_GetObjectItem(root, "btn");
+        cJSON *x = cJSON_GetObjectItem(root, "x");
+        cJSON *y = cJSON_GetObjectItem(root, "y");
+        cJSON *w = cJSON_GetObjectItem(root, "w");
+        cJSON *hold = cJSON_GetObjectItem(root, "hold");
+        int ix = x ? x->valueint : 0;
+        int iy = y ? y->valueint : 0;
+        int iw = w ? w->valueint : 0;
+        /* 钳制到 int8 有效范围，防异常值截断成负方向 */
+        if (ix > 127) ix = 127;
+        if (ix < -127) ix = -127;
+        if (iy > 127) iy = 127;
+        if (iy < -127) iy = -127;
+        if (iw > 127) iw = 127;
+        if (iw < -127) iw = -127;
+        usb_hid_mouse_report(btn ? btn->valueint : 0,
+                             (int8_t)ix, (int8_t)iy, (int8_t)iw,
+                             hold ? hold->valueint : 0);
+    } else if (strcmp(t, "ota") == 0) {
+        cJSON *u = cJSON_GetObjectItem(root, "url");
+        if (u && u->valuestring && strlen(u->valuestring) < 512 && ota_start(u->valuestring))
+            ws_send_text("{\"type\":\"ota\",\"status\":\"started\"}");
+    } else if (strcmp(t, "pwr") == 0) {
+        ESP_LOGW(TAG, "Power button trigger");
+        ws_send_text("{\"type\":\"pwr_ack\",\"status\":\"ok\"}");
+        pwr_rst_trigger(PWR_GPIO);
+    } else if (strcmp(t, "rst") == 0) {
+        ESP_LOGW(TAG, "Reset button trigger");
+        ws_send_text("{\"type\":\"rst_ack\",\"status\":\"ok\"}");
+        pwr_rst_trigger(RST_GPIO);
+    } else if (strcmp(t, "wifi_config") == 0) {
+        cJSON *s = cJSON_GetObjectItem(root, "ssid");
+        cJSON *p = cJSON_GetObjectItem(root, "pass");
+        char ssid[33] = {0}, pass[65] = {0};
+        if (s && s->valuestring) snprintf(ssid, sizeof(ssid), "%s", s->valuestring);
+        if (p && p->valuestring) snprintf(pass, sizeof(pass), "%s", p->valuestring);
+        if (ssid[0]) {
+            nvs_handle_t nvs;
+            if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
+                nvs_set_str(nvs, "ssid", ssid);
+                nvs_set_str(nvs, "pass", pass);
+                nvs_commit(nvs);
+                nvs_close(nvs);
+            }
+            ESP_LOGW(TAG, "WiFi config updated, restarting...");
+            vTaskDelay(pdMS_TO_TICKS(300));
+            tud_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(300));
+            esp_restart();
+        }
+    } else if (strcmp(t, "token_config") == 0) {
+        cJSON *tk = cJSON_GetObjectItem(root, "token");
+        if (tk && tk->valuestring && tk->valuestring[0]) {
+            nvs_handle_t nvs;
+            if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
+                nvs_set_str(nvs, "token", tk->valuestring);
+                nvs_commit(nvs);
+                nvs_close(nvs);
+                ESP_LOGW(TAG, "token updated in NVS");
+            }
+            ws_send_text("{\"type\":\"token_ack\",\"status\":\"ok\"}");
+            ws_client_force_close();  /* 强制重连，用新 token 重新注册 */
+        } else {
+            ws_send_text("{\"type\":\"token_ack\",\"status\":\"empty\"}");
+        }
+    }
+    cJSON_Delete(root);
+}
+
+static void send_register(void)
+{
+    uint8_t mac[6];
+    esp_efuse_mac_get_default(mac);
+    char token[80] = "";
+    nvs_handle_t nvs;
+    if (nvs_open("wifi", NVS_READONLY, &nvs) == ESP_OK) {
+        size_t len = sizeof(token);
+        if (nvs_get_str(nvs, "token", token, &len) != ESP_OK) token[0] = '\0';
+        nvs_close(nvs);
+    }
+    if (!token[0]) { ESP_LOGW(TAG, "no token in NVS, skip register"); return; }
+    char reg[180];
+    snprintf(reg, sizeof(reg),
+             "{\"type\":\"register\",\"device\":\"esp32_%02x%02x%02x\",\"token\":\"%s\",\"channel\":0}",
+             mac[3], mac[4], mac[5], token);
+    ws_send_text(reg);
+}
+
+static void on_ws_connect(void)
+{
+    send_register();
+}
+
+static void on_ws_disconnect(int close_status)
+{
+    ESP_LOGW(TAG, "WS disconnected (close_status=%d)", close_status);
+    /* 1008 = relay 拒绝注册（token 缺失/错误/超时未注册）→ 进入配网让用户修正 */
+    if (close_status == 1008 && !provisioning_is_active()) {
+        ESP_LOGW(TAG, "register rejected, entering provisioning");
+        start_provisioning();
+    }
+}
+
+/* ── Main ── */
+void app_main(void)
+{
+    ESP_LOGI(TAG, "=== esp-macro HID + remote control ===");
+
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+
+    /* 主板开机/重启：输出驱动光耦，初始拉低 */
+    gpio_config_t pwr_conf = {
+        .intr_type = GPIO_INTR_DISABLE,
+        .mode = GPIO_MODE_OUTPUT,
+        .pin_bit_mask = (1ULL << PWR_GPIO) | (1ULL << RST_GPIO),
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+    };
+    gpio_config(&pwr_conf);
+    gpio_set_level(PWR_GPIO, 0);
+    gpio_set_level(RST_GPIO, 0);
+    pwr_rst_queue = xQueueCreate(4, sizeof(gpio_num_t));
+    xTaskCreate(pwr_rst_task, "pwr_rst", 2048, NULL, 4, NULL);
+
+    /* USB HID 键鼠 */
+    usb_hid_init();
+
+    /* WiFi + WS */
+    wifi_init();
+    if (xEventGroupWaitBits(wifi_event_group, WIFI_CONNECTED_BIT,
+                            pdFALSE, pdTRUE, pdMS_TO_TICKS(30000)) == pdTRUE) {
+        ESP_LOGI(TAG, "WiFi connected");
+    } else {
+        ESP_LOGW(TAG, "WiFi timeout, entering provisioning");
+        start_provisioning();
+    }
+
+    xTaskCreate(wifi_rssi_task, "wifi_rssi", 3072, NULL, 3, NULL);
+
+    if (!provisioning_is_active()) {
+        ws_client_start(RELAY_URI, on_text, on_ws_disconnect, on_ws_connect);
+        ws_client_set_reg_tick_cb(send_register);
+        ESP_LOGI(TAG, "WS client started: %s", RELAY_URI);
+    }
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}

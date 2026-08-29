@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""
+esp-macro relay — ESP32 HID 键鼠 + 电脑远程控制服务器
+=====================================================
+ESP32(USB HID) ↔ 网页(远程键鼠/电源/OTA/WiFi)
+
+用法:
+  pip install websockets
+  relay.py [--port 8766] [--bind 0.0.0.0]
+
+配置:
+  server/.env  ->  RELAY_TOKEN=<token>  访问令牌(网页+ESP32 共用)
+  不设置 RELAY_TOKEN 时无认证(仅本地/内网使用)
+
+认证(参考 intercom):
+  网页页面   -> nginx auth_basic 保护(部署时配置)
+  WebSocket  -> 应用层 token: register 时校验 RELAY_TOKEN
+
+协议:
+  ESP32:  {"type":"register","device":"esp32_xxx","token":"..."} → {"type":"register_ack"}
+  网页:   {"type":"register","user":"xxx","token":"..."} → {"type":"register_ack"}
+  转发:   {"type":"hid_key"|"hid_mouse"|"pwr"|"rst"|"ota"|"wifi_config", "device":"esp32_xxx", ...}
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import re
+from pathlib import Path
+
+import websockets
+from websockets.asyncio.server import serve
+from websockets.http11 import Response
+from websockets.datastructures import Headers
+
+HERE = Path(__file__).parent
+WEB_DIR = HERE / "web"
+
+
+def _load_env():
+    """读取 server/.env（KEY=VALUE，支持 # 注释），不覆盖已有环境变量。"""
+    env_file = HERE / ".env"
+    if not env_file.is_file():
+        return
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        os.environ.setdefault(k.strip(), v.strip())
+
+
+_load_env()
+RELAY_TOKEN = os.environ.get("RELAY_TOKEN", "").strip()
+
+
+class RelayHub:
+    def __init__(self):
+        self.esp32s: dict[str, "ClientConn"] = {}   # device -> conn
+        self.browsers: dict[str, "ClientConn"] = {} # user -> conn
+
+    def remove(self, c: "ClientConn"):
+        for d in (self.esp32s, self.browsers):
+            for k, v in list(d.items()):
+                if v is c:
+                    del d[k]
+
+
+class ClientConn:
+    def __init__(self, ws, hub: RelayHub):
+        self.ws = ws
+        self.hub = hub
+        self.is_esp32 = False
+        self.user = ""
+
+    async def send_json(self, data: dict):
+        try:
+            await self.ws.send(json.dumps(data, ensure_ascii=False))
+        except websockets.exceptions.ConnectionClosed:
+            pass
+
+    async def kick_close(self):
+        """踢掉目标 ESP32：关闭其 WS 连接，触发固件自动重连(假连变真连)"""
+        try:
+            await asyncio.wait_for(self.ws.close(4001, "kicked by user"), timeout=3)
+        except (websockets.exceptions.ConnectionClosed, asyncio.TimeoutError):
+            pass
+        except Exception as e:
+            print(f"[kick] close error: {e}")
+
+    async def handle(self):
+        try:
+            async for msg in self.ws:
+                if not isinstance(msg, str):
+                    continue
+                if len(msg) > 8192:   # 防超大消息
+                    await self.ws.close(1009, "message too large")
+                    return
+                try:
+                    data = json.loads(msg)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                t = data.get("type", "")
+                if t == "ping":
+                    await self.send_json({"type": "pong"})
+                elif t == "kick" and not self.is_esp32:
+                    # 网页请求踢掉某设备：断开其 WS 连接，固件会自动重连
+                    target = data.get("device", "")
+                    c = self.hub.esp32s.get(target)
+                    if c and c is not self:
+                        print(f"[kick] {target}")
+                        del self.hub.esp32s[target]
+                        asyncio.create_task(c.kick_close())
+                elif self.is_esp32:
+                    # ESP32 回传状态 → 广播给所有网页
+                    for u, c in list(self.hub.browsers.items()):
+                        asyncio.create_task(c.send_json(data))
+                elif t == "hid_key" or t == "hid_uac" or t == "hid_mouse" \
+                        or t == "pwr" or t == "rst" or t == "ota" or t == "wifi_config" \
+                        or t == "token_config":
+                    target = data.get("device", "")
+                    for dev, c in list(self.hub.esp32s.items()):
+                        if not target or dev == target:
+                            asyncio.create_task(c.send_json(data))
+        except websockets.exceptions.ConnectionClosed:
+            pass
+        finally:
+            self.hub.remove(self)
+            print(f"[断开] {self.user or self.ws.remote_address}")
+
+
+async def client_handler(ws, hub: RelayHub):
+    print(f"[连接] incoming from {ws.remote_address}")
+    real_ip = ws.request.headers.get("x-real-ip", "") if ws.request else ""
+    c = ClientConn(ws, hub)
+    try:
+        raw = await asyncio.wait_for(ws.recv(), timeout=30)
+    except asyncio.TimeoutError:
+        print(f"[连接] timeout waiting for register from {ws.remote_address}")
+        await ws.close(1008, "no registration within 30s")
+        return
+    except websockets.exceptions.ConnectionClosed as e:
+        print(f"[连接] {ws.remote_address} closed before register: {e}")
+        return
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        print(f"[拒绝] bad JSON from {ws.remote_address}: {raw!r} err={e}")
+        await ws.close(1008, "invalid registration")
+        return
+
+    if not isinstance(data, dict) or data.get("type") != "register":
+        await ws.close(1008, "first msg must be register")
+        return
+
+    # 统一 token 校验：网页 + ESP32 都要
+    if RELAY_TOKEN and data.get("token") != RELAY_TOKEN:
+        ip = real_ip or (ws.remote_address[0] if ws.remote_address else "?")
+        print(f"[拒绝] invalid token from {ip}: got={data.get('token','')!r}")
+        await ws.close(1008, "invalid token")
+        return
+
+    if str(data.get("device", "")).startswith("esp32"):
+        dev = data["device"]
+        if not re.match(r"^esp32[\w\u4e00-\u9fa5\-]{1,32}$", dev):
+            ip = real_ip or (ws.remote_address[0] if ws.remote_address else "?")
+            print(f"[拒绝] invalid esp32 name {dev!r} from {ip}")
+            await ws.close(1008, "invalid device name")
+            return
+        c.is_esp32 = True
+        c.user = dev
+        old = hub.esp32s.get(dev)
+        if old:
+            await old.ws.close(4000, "replaced")
+        hub.esp32s[dev] = c
+        print(f"[连接] ESP32: {dev}")
+        await c.send_json({"type": "register_ack"})
+    else:
+        name = data.get("user", "").strip() or "访客"
+        c.user = name
+        hub.browsers[name] = c
+        print(f"[连接] 网页: {name}")
+        await c.send_json({"type": "register_ack"})
+        # 通知 esp32 设备列表
+        await c.send_json({"type": "device_list", "devices": sorted(hub.esp32s.keys())})
+
+    await c.handle()
+
+
+async def main():
+    parser = argparse.ArgumentParser(description="esp-macro HID relay")
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--bind", type=str, default="0.0.0.0", help="绑定地址(部署时用 127.0.0.1)")
+    parser.add_argument("--web", type=str, default=str(WEB_DIR), help="web 页面目录")
+    args = parser.parse_args()
+
+    hub = RelayHub()
+    print(f"\n{'='*50}")
+    print(f"  esp-macro relay @ {args.bind}:{args.port}")
+    print(f"  ├─ web: {args.web}")
+    print(f"  ├─ 网页 -> http://localhost:{args.port}/index.html")
+    print(f"  └─ token: {'enabled' if RELAY_TOKEN else 'DISABLED (empty, 无认证!)'}")
+    print(f"{'='*50}\n")
+
+    async def http_handler(conn, request):
+        # WebSocket 升级请求 → 返回 None 继续握手(token 校验在 register)
+        if request.headers.get("Upgrade", "").lower() == "websocket":
+            return None
+        path = request.path if request.path else "/"
+        if path == "/" or path == "":
+            path = "/index.html"
+        # 安全：只允许 web 目录内文件（relative_to 拒绝任何 ../ 逃逸）
+        file = (Path(args.web) / path.lstrip("/")).resolve()
+        try:
+            file.relative_to(Path(args.web).resolve())
+        except ValueError:
+            return conn.respond(403, "Forbidden")
+        suffix_map = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "application/javascript",
+            ".css": "text/css",
+            ".png": "image/png",
+            ".ico": "image/x-icon",
+        }
+        content_type = suffix_map.get(file.suffix, "application/octet-stream")
+        try:
+            if file.suffix in (".png", ".ico", ".jpg", ".gif", ".woff2", ".bin"):
+                body = file.read_bytes()
+                return Response(200, "OK", Headers({"Content-Type": content_type, "Cache-Control": "no-cache"}), body)
+            text = file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            try:
+                text = file.read_text(encoding="gbk")
+            except (OSError, UnicodeDecodeError):
+                return conn.respond(404, "Not Found")
+        return Response(200, "OK", Headers({"Content-Type": content_type, "Cache-Control": "no-cache"}), text.encode("utf-8"))
+
+    async with serve(
+        lambda ws: client_handler(ws, hub),
+        args.bind, args.port,
+        process_request=http_handler,
+    ):
+        await asyncio.get_running_loop().create_future()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n  Stopped")

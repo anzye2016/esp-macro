@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP-MACRO · 远程控制</title>
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="icon" type="image/x-icon" href="favicon.ico">
+<link rel="apple-touch-icon" href="favicon.png">
+<style>
+:root{--bg:#0d1117;--surface:#161b22;--border:#30363d;--text:#e6edf3;--dim:#8b949e;--accent:#238636;--danger:#f85149}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,sans-serif;min-height:100vh;padding:20px;overscroll-behavior:none}
+h1{font-size:18px;letter-spacing:.05em;margin-bottom:16px;display:flex;align-items:center;gap:10px}
+.status-dot{width:10px;height:10px;border-radius:50%;background:#484f58;display:inline-block}
+.status-dot.on{background:var(--accent)}
+.status-dot.off{background:var(--danger)}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px;margin-bottom:16px}
+.card h2{font-size:14px;color:var(--dim);margin-bottom:12px;text-transform:uppercase;letter-spacing:.06em}
+select,input,button,textarea{background:#0d1117;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px 10px;font-size:14px;font-family:inherit}
+select:focus,input:focus,button:focus,textarea:focus{outline:none;border-color:var(--accent)}
+button{cursor:pointer;transition:background .15s;user-select:none;-webkit-user-select:none;text-align:center}
+button:hover{background:#21262d}
+button:active{transform:translateY(1px)}
+button.primary{background:var(--accent);border-color:var(--accent)}
+button.primary:hover{background:#2ea043}
+button.danger{background:var(--danger);border-color:var(--danger)}
+button.on{background:#2ea043;border-color:#2ea043;color:#fff}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.mbtn-row button{min-width:72px;min-height:38px}
+.keygrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(54px,1fr));gap:6px}
+.keygrid button{min-height:44px;font-size:15px;display:flex;align-items:center;justify-content:center;width:100%}
+.wide{flex:1;min-width:200px}
+.status{font-size:12px;color:var(--dim);margin-top:8px;min-height:18px}
+.touchpad{margin-top:10px;width:100%;height:200px;background:#0d1117;border:1px solid var(--border);border-radius:6px;display:flex;align-items:center;justify-content:center;position:relative;touch-action:none;cursor:crosshair;overflow:hidden}
+.touchpad.active{border-color:var(--accent);background:#161b22}
+.mod{display:inline-block;background:#0d1117;color:var(--dim);border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:12px;cursor:pointer}
+.mod:hover{background:#21262d}
+.mod.active{background:#2ea043;border-color:#2ea043;color:#fff}
+label{font-size:12px;color:var(--dim);margin-right:4px}
+.srvo{display:flex;gap:6px;flex-wrap:wrap}
+.srvo button{min-height:36px;min-width:44px;font-size:13px}
+input.num{width:70px;text-align:center}
+.hint{font-size:12px;color:var(--dim);margin-top:8px}
+</style>
+</head>
+<body>
+<h1><span id="dot" class="status-dot"></span> ESP-MACRO 远程控制</h1>
+
+<div class="card">
+  <h2>访问令牌</h2>
+  <div class="row">
+    <input id="tokenInput" type="password" placeholder="Token" style="flex:1">
+    <button id="tokenBtn">保存并连接</button>
+    <span id="tokenStatus" class="status"></span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>目标设备</h2>
+  <div class="row">
+    <select id="device" class="wide"><option value="">全部设备</option></select>
+    <button id="kickBtn" class="danger" title="断开目标设备连接，其自动重连（假连变真连）">剔除</button>
+    <span id="devStatus" class="status"></span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>鼠标</h2>
+  <div class="row mbtn-row">
+    <button id="mbtn" data-btn="1" class="primary">左键</button>
+    <button id="mu" data-dir="up" title="向上移动（按住持续）">↑</button>
+    <button data-btn="2" class="danger">右键</button>
+    <span style="flex:1"></span>
+    <span id="mouseStatus" class="status"></span>
+  </div>
+  <div class="row mbtn-row" style="margin-top:10px">
+    <button id="ml" data-dir="left" title="向左移动（按住持续）">←</button>
+    <button id="md" data-dir="down" title="向下移动（按住持续）">↓</button>
+    <button id="mr" data-dir="right" title="向右移动（按住持续）">→</button>
+    <input id="mstep" class="num" type="number" min="1" max="127">
+  </div>
+  <div class="row mbtn-row" style="margin-top:10px">
+    <button data-btn="4">中键</button>
+    <button id="dragBtn" title="按住左键拖动（toggle，再点释放）">DRAG</button>
+    <button id="wu" data-wheel="up" title="滚轮向上（按住持续）">W↑</button>
+    <button id="wd" data-wheel="down" title="滚轮向下（按住持续）">W↓</button>
+  </div>
+  <div class="row mbtn-row" style="margin-top:10px">
+    <button id="lockBtn" title="Win+L 锁定系统">LOCK</button>
+    <button id="uacBtn" title="UAC 提权确认">UAC</button>
+    <button id="jsBtn" title="JS 开发者工具序列">JS</button>
+  </div>
+  <div class="touchpad" id="touchpad"></div>
+</div>
+
+<div class="card">
+  <h2>自动输入</h2>
+  <div class="row">
+    <textarea id="typeInput" rows="3" style="flex:1;resize:vertical"></textarea>
+    <button id="typeBtn" class="primary" style="margin-left:8px;align-self:center">发送</button>
+  </div>
+  <div class="row">
+    <span id="typeStatus" class="status"></span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>键盘</h2>
+  <div class="row" style="margin-bottom:8px">
+    <button class="mod" data-mod="ctrl" title="锁存：点一下锁定，再按其他键即组合键，再点取消">Ctrl</button>
+    <button class="mod" data-mod="alt" title="锁存：点一下锁定，再按其他键即组合键，再点取消">Alt</button>
+    <button class="mod" data-mod="shift" title="锁存：点一下锁定，再按其他键即组合键，再点取消">Shift</button>
+    <button class="mod" data-mod="win" title="锁存：点一下锁定，再按其他键即组合键，再点取消">Win</button>
+    <span style="flex:1"></span>
+    <span id="kbdStatus" class="status"></span>
+  </div>
+  <div class="keygrid" id="keygrid"></div>
+</div>
+
+<div class="card">
+  <h2>电源控制</h2>
+  <div class="row">
+    <button id="pwrBtn" class="primary">开机</button>
+    <button id="rstBtn" class="danger">重启</button>
+    <span id="pwrStatus" class="status"></span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>OTA 固件升级</h2>
+  <div class="row">
+    <input id="otaUrl" class="wide" value="http://192.168.1.100:8766/firmware/esp_macro.bin" placeholder="http://.../esp_macro.bin">
+    <button id="otaBtn" class="primary">升级</button>
+    <span id="otaStatus" class="status"></span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>WiFi 配置</h2>
+  <div class="row">
+    <input id="wifiSsid" placeholder="SSID" style="flex:1">
+    <input id="wifiPass" type="password" placeholder="密码" style="flex:1">
+    <button id="wifiBtn">保存并重启</button>
+    <span id="wifiStatus" class="status"></span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Token 配置</h2>
+  <div class="row">
+    <input id="tokenCfg" type="password" placeholder="新 Token" style="flex:1">
+    <button id="tokenCfgBtn">修改 Token</button>
+    <span id="tokenCfgStatus" class="status"></span>
+  </div>
+</div>
+
+<script>
+var ws=null, wsToken='', modifiers={ctrl:false,alt:false,shift:false,win:false};
+function $(id){return document.getElementById(id)}
+function setConn(txt){$('tokenStatus').textContent=txt}
+var savedToken=localStorage.getItem('macro_token');
+if(savedToken){$('tokenInput').value=savedToken;wsToken=savedToken;}
+
+// ── 连接 ──
+function connect(){
+  var proto=location.protocol==='https:'?'wss:':'ws:';
+  var base=location.pathname.replace(/[^/]*$/,'');
+  ws=new WebSocket((proto)+'//'+location.host+base);
+  ws.onopen=function(){
+    $('dot').className='status-dot on';
+    ws.send(JSON.stringify({type:'register',user:'web',token:wsToken}));
+    // 连接(含刷新/重连)后同步拖拽状态到固件，避免 held 残留失配
+    send({type:'hid_mouse',btn:1,hold:dragOn?1:2});
+  };
+  ws.onclose=function(e){
+    $('dot').className='status-dot off';
+    if(e.code===1008){
+      // token 错误：停止自动重连，避免持续触发服务器认证失败记录
+      setConn('Token 错误，请重新输入');
+      return;
+    }
+    setConn('连接断开，重连中...');
+    setTimeout(connect,3000);
+  };
+  ws.onmessage=function(e){
+    var d;
+    try{d=JSON.parse(e.data);}
+    catch(_){return;}
+    if(d.type==='register_ack'){setConn('已连接');}
+    else if(d.type==='device_list'){refreshDevices(d.devices)}
+    else if(d.type==='pong'){}
+    else if(d.type==='pwr_ack'){$('pwrStatus').textContent='✅ 设备已确认开机指令';}
+    else if(d.type==='rst_ack'){$('pwrStatus').textContent='✅ 设备已确认重启指令';}
+    else if(d.type==='ota'&&d.status){
+      var s=d.status;
+      if(s==='started'){$('otaStatus').textContent='OTA 已开始，设备下载中...';}
+      else if(s==='progress'){$('otaStatus').textContent='OTA 下载 '+d.pct+'%';}
+      else if(s==='success'){$('otaStatus').textContent='✅ OTA 成功，设备重启中';}
+      else if(s==='init_failed'){$('otaStatus').textContent='❌ OTA 初始化失败';}
+      else if(s==='connect_failed'){$('otaStatus').textContent='❌ OTA 连接固件服务器失败';}
+      else if(s==='http_error'){$('otaStatus').textContent='❌ OTA 服务器返回非 200';}
+      else if(s==='no_partition'){$('otaStatus').textContent='❌ OTA 无可用分区';}
+      else if(s==='begin_failed'){$('otaStatus').textContent='❌ OTA begin 失败';}
+      else if(s==='read_error'){$('otaStatus').textContent='❌ OTA 下载读取错误';}
+      else if(s==='write_failed'){$('otaStatus').textContent='❌ OTA 写入失败';}
+      else if(s==='size_mismatch'){$('otaStatus').textContent='❌ OTA 大小不匹配';}
+      else if(s==='end_failed'){$('otaStatus').textContent='❌ OTA 校验失败';}
+      else if(s==='set_boot_failed'){$('otaStatus').textContent='❌ OTA 启动分区设置失败';}
+      else{$('otaStatus').textContent='OTA: '+s;}
+    }
+  };
+}
+$('tokenBtn').onclick=function(){
+  wsToken=$('tokenInput').value.trim();
+  if(!wsToken){setConn('请输入 Token');return}
+  localStorage.setItem('macro_token',wsToken);
+  if(ws)ws.close();
+  setConn('连接中...');
+  connect();
+};
+if(savedToken){setConn('连接中...');connect();}
+else{setConn('请输入 Token 后连接');}
+
+function refreshDevices(devs){
+  var sel=$('device'), cur=sel.value;
+  sel.innerHTML='<option value="">全部设备</option>';
+  devs.forEach(function(d){
+    var o=document.createElement('option');o.value=d;o.textContent=d;sel.appendChild(o);
+  });
+  var saved=localStorage.getItem('macro_device')||'';
+  if(saved&&devs.indexOf(saved)>=0)sel.value=saved;
+  else if(devs.indexOf(cur)>=0)sel.value=cur;
+}
+$('device').onchange=function(){
+  localStorage.setItem('macro_device',this.value);
+};
+function target(){return $('device').value}
+function send(obj){
+  if(!ws||ws.readyState!==WebSocket.OPEN){alert('WebSocket 未连接');return}
+  obj.device=target();
+  ws.send(JSON.stringify(obj));
+}
+function sendAll(obj){
+  if(!ws||ws.readyState!==WebSocket.OPEN){alert('WebSocket 未连接');return}
+  ws.send(JSON.stringify(obj)); // 不带 device，发给所有 esp32
+}
+$('kickBtn').onclick=function(){
+  var dev=target();
+  if(!dev){$('devStatus').textContent='请先选择要剔除的设备';return}
+  if(!confirm('剔除设备「'+dev+'」？其将断开并自动重连'))return;
+  $('devStatus').textContent='已发送剔除: '+dev;
+  send({type:'kick',device:dev});
+};
+
+// ── 键盘 ──
+var KEYS=['esc','f1','f2','f3','f4','f5','f6','f7','f8','f9','f10','f11','f12',
+  '~','1','2','3','4','5','6','7','8','9','0','-','=','backspace',
+  'tab','q','w','e','r','t','y','u','i','o','p','[',']','\\',
+  'capslock','a','s','d','f','g','h','j','k','l',';',"'",'enter',
+  'z','x','c','v','b','n','m',',','.','/',
+  'space',
+  'ctrl','win','alt','shift',
+  'up','down','left','right','home','end','pgup','pgdn','insert','del'];
+var DIR_KEYS={up:1,down:1,left:1,right:1};
+var kDirT={},kDirI={};
+function kbdDirDown(dir){
+  send({type:'hid_key',key:dir});
+  var k='kbd:'+dir;
+  if(kDirT[k])return;
+  kDirT[k]=setTimeout(function(){kDirI[k]=setInterval(function(){send({type:'hid_key',key:dir});},80);},350);
+}
+function kbdDirUp(dir){
+  var k='kbd:'+dir;
+  if(kDirT[k]){clearTimeout(kDirT[k]);kDirT[k]=null;}
+  if(kDirI[k]){clearInterval(kDirI[k]);kDirI[k]=null;}
+}
+(function(){
+  var g=$('keygrid');
+  var LABEL={'backspace':'⌫','capslock':'Caps','space':'␣'};
+  KEYS.forEach(function(k){
+    var b=document.createElement('button');b.textContent=LABEL[k]||k.toUpperCase();
+    if(DIR_KEYS[k]){
+      b.onmousedown=function(){kbdDirDown(k)};
+      b.onmouseup=function(){kbdDirUp(k)};
+      b.onmouseleave=function(){kbdDirUp(k)};
+      b.ontouchstart=function(e){e.preventDefault();kbdDirDown(k)};
+      b.ontouchend=function(){kbdDirUp(k)};
+      b.ontouchcancel=function(){kbdDirUp(k)};
+    }else{
+      b.onclick=function(){
+        var name=k;
+        if(name==='~')name='shift+`';
+        var mods=[];
+        if(modifiers.ctrl)mods.push('ctrl');
+        if(modifiers.alt)mods.push('alt');
+        if(modifiers.shift)mods.push('shift');
+        if(modifiers.win)mods.push('win');
+        if(mods.length)name=mods.join('+')+'+'+k;
+        $('kbdStatus').textContent='发送: '+name;
+        send({type:'hid_key',key:name});
+      };
+    }
+    g.appendChild(b);
+  });
+})();
+document.querySelectorAll('.mod').forEach(function(b){
+  b.onclick=function(){
+    modifiers[b.dataset.mod]=!modifiers[b.dataset.mod];
+    b.classList.toggle('active',modifiers[b.dataset.mod]);
+  };
+});
+$('lockBtn').onclick=function(){send({type:'hid_key',key:'win+l'})};
+$('uacBtn').onclick=function(){send({type:'hid_key',key:'left'});setTimeout(function(){send({type:'hid_key',key:'enter'})},150)};
+$('jsBtn').onclick=function(){
+  var seq=['backspace','x','x','x','x','x','x'],i=0;
+  function next(){
+    if(i>=seq.length)return;
+    send({type:'hid_key',key:seq[i++]});
+    setTimeout(next,i==1?5000:150);
+  }
+  next();
+};
+
+// ── 自动打字 ──
+var TYPE_SYM={' ':'space','-':'-','=':'=','[':'[',']':']','\\':'\\',';':';',"'":"'",'`':'`',',':',','.':'.','/':'/','\n':'enter','\t':'tab'};
+function typeChar(ch){
+  if(ch===' ')return 'space';
+  var c=ch.toLowerCase();
+  if(c>='a'&&c<='z')return ch>='A'&&ch<='Z'?'shift+'+c:c;
+  if(c>='0'&&c<='9')return c;
+  return TYPE_SYM[ch]||null;
+}
+$('typeBtn').onclick=function(){
+  var text=$('typeInput').value;
+  if(!text){$('typeStatus').textContent='请输入内容';return}
+  var seq=[],invalid=[];
+  for(var i=0;i<text.length;i++){
+    var k=typeChar(text[i]);
+    if(k===null){invalid.push(text[i]);}
+    else{seq.push(k);}
+  }
+  if(invalid.length){$('typeStatus').textContent='跳过不支持字符: '+invalid.join(' ');}
+  if(!seq.length)return;
+  var done=0;
+  function next(){
+    if(done>=seq.length){
+      $('typeStatus').textContent='已发送 '+seq.length+' 键'+(invalid.length?'，跳过 '+invalid.length:'');
+      return;
+    }
+    send({type:'hid_key',key:seq[done++]});
+    setTimeout(next,150);
+  }
+  next();
+};
+
+// ── 鼠标 ──
+document.querySelectorAll('#mbtn,[data-btn]').forEach(function(b){
+  if(!b.dataset.btn)return;
+  b.onclick=function(){send({type:'hid_mouse',btn:parseInt(b.dataset.btn)})};
+});
+var dragOn=false;
+$('dragBtn').onclick=function(){
+  dragOn=!dragOn;
+  $('dragBtn').classList.toggle('on',dragOn);
+  send({type:'hid_mouse',btn:1,hold:dragOn?1:2});
+};
+var mStep=parseInt(localStorage.getItem('m_step'),10);
+if(isNaN(mStep)||mStep<1||mStep>127)mStep=10;
+$('mstep').value=mStep;
+$('mstep').onchange=function(){
+  var n=parseInt(this.value,10);
+  if(isNaN(n))n=10;
+  if(n<1)n=1;
+  if(n>127)n=127;
+  mStep=n;
+  localStorage.setItem('m_step',n);
+  this.value=n;
+};
+var mDirT={},mDirI={};
+function mouseDir(dir){
+  var d={up:[0,-mStep],down:[0,mStep],left:[-mStep,0],right:[mStep,0]}[dir]||[0,0];
+  send({type:'hid_mouse',x:d[0],y:d[1]});
+}
+function mouseDirDown(dir){
+  mouseDir(dir);
+  var k='m:'+dir;
+  if(mDirT[k])return;
+  mDirT[k]=setTimeout(function(){mDirI[k]=setInterval(function(){mouseDir(dir);},80);},350);
+}
+function mouseDirUp(dir){
+  var k='m:'+dir;
+  if(mDirT[k]){clearTimeout(mDirT[k]);mDirT[k]=null;}
+  if(mDirI[k]){clearInterval(mDirI[k]);mDirI[k]=null;}
+}
+document.querySelectorAll('[data-dir]').forEach(function(b){
+  var dir=b.dataset.dir;
+  b.onmousedown=function(){mouseDirDown(dir)};
+  b.onmouseup=function(){mouseDirUp(dir)};
+  b.onmouseleave=function(){mouseDirUp(dir)};
+  b.ontouchstart=function(e){e.preventDefault();mouseDirDown(dir)};
+  b.ontouchend=function(){mouseDirUp(dir)};
+  b.ontouchcancel=function(){mouseDirUp(dir)};
+});
+var wDirT={},wDirI={};
+function wheelDir(dir){
+  send({type:'hid_mouse',w:dir==='up'?mStep:-mStep});
+}
+function wheelDirDown(dir){
+  wheelDir(dir);
+  var k='w:'+dir;
+  if(wDirT[k])return;
+  wDirT[k]=setTimeout(function(){wDirI[k]=setInterval(function(){wheelDir(dir);},80);},350);
+}
+function wheelDirUp(dir){
+  var k='w:'+dir;
+  if(wDirT[k]){clearTimeout(wDirT[k]);wDirT[k]=null;}
+  if(wDirI[k]){clearInterval(wDirI[k]);wDirI[k]=null;}
+}
+document.querySelectorAll('[data-wheel]').forEach(function(b){
+  var dir=b.dataset.wheel;
+  b.onmousedown=function(){wheelDirDown(dir)};
+  b.onmouseup=function(){wheelDirUp(dir)};
+  b.onmouseleave=function(){wheelDirUp(dir)};
+  b.ontouchstart=function(e){e.preventDefault();wheelDirDown(dir)};
+  b.ontouchend=function(){wheelDirUp(dir)};
+  b.ontouchcancel=function(){wheelDirUp(dir)};
+});
+
+// ── 触摸板（滑动/按住左键移动 + 轻点/单击左键 + 双击）──
+(function(){
+  var tp=$('touchpad');
+  if(!tp)return;
+  var SENS=4, DEADZONE=8;
+  var _px=0,_py=0,_lx=0,_ly=0;
+  var _moving=false,_mdP=false,_lt=0;
+  var _accX=0,_accY=0,_accT=null;
+  function flush(){
+    _accT=null;
+    if(_accX||_accY){
+      send({type:'hid_mouse',x:_accX,y:_accY});
+      _accX=0;_accY=0;
+    }
+  }
+  function acc(dx,dy){
+    _accX+=dx;_accY+=dy;
+    if(!_accT)_accT=setTimeout(flush,12);
+  }
+  function tap(){
+    var now=Date.now();
+    if(now-_lt<300){send({type:'hid_mouse',btn:1});_lt=0;}
+    else{send({type:'hid_mouse',btn:1});_lt=now;}
+  }
+  function startMove(x,y){
+    _px=x;_py=y;_lx=x;_ly=y;_moving=false;_accX=0;_accY=0;
+  }
+  function moveTo(x,y){
+    var dx=x-_px,dy=y-_py;
+    _px=x;_py=y;
+    if(!_moving&&Math.abs(x-_lx)+Math.abs(y-_ly)>DEADZONE)_moving=true;
+    if(_moving)acc(dx*SENS,dy*SENS);
+  }
+  function endMove(){
+    if(_accT){clearTimeout(_accT);flush();}
+    if(!_moving)tap();
+    _moving=false;
+  }
+  // 触摸
+  tp.addEventListener('touchstart',function(e){
+    e.preventDefault();
+    startMove(e.touches[0].clientX,e.touches[0].clientY);
+  },{passive:false});
+  tp.addEventListener('touchmove',function(e){
+    e.preventDefault();
+    moveTo(e.touches[0].clientX,e.touches[0].clientY);
+  },{passive:false});
+  tp.addEventListener('touchend',function(e){
+    e.preventDefault();
+    endMove();
+  },{passive:false});
+  tp.addEventListener('touchcancel',function(){endMove();});
+  // 桌面鼠标：按住左键移动，不按住不动作；松开未移动则单击
+  tp.addEventListener('mousedown',function(e){
+    if(e.button!==0)return;
+    e.preventDefault();
+    _mdP=true;
+    startMove(e.clientX,e.clientY);
+  });
+  tp.addEventListener('mousemove',function(e){
+    if(!_mdP)return;
+    if(!(e.buttons&1)){_mdP=false;endMove();return;}
+    moveTo(e.clientX,e.clientY);
+  });
+  tp.addEventListener('mouseup',function(e){
+    if(e.button!==0)return;
+    if(_mdP)endMove();
+    _mdP=false;
+  });
+  tp.addEventListener('mouseleave',function(){
+    if(_mdP){_mdP=false;endMove();}
+  });
+})();
+
+// ── 电源 ──
+$('pwrBtn').onclick=function(){
+  if(!confirm('确认开机？'))return;
+  $('pwrStatus').textContent='已发送开机指令（设备无回执）';send({type:'pwr'});
+};
+$('rstBtn').onclick=function(){
+  if(!confirm('确认重启？'))return;
+  $('pwrStatus').textContent='已发送重启指令（设备无回执）';send({type:'rst'});
+};
+
+// ── OTA ──
+$('otaBtn').onclick=function(){
+  var url=$('otaUrl').value.trim();
+  if(!url){$('otaStatus').textContent='请输入固件地址';return}
+  if(!confirm('确认升级固件？设备将重启'))return;
+  $('otaStatus').textContent='OTA 开始...';
+  send({type:'ota',url:url});
+};
+
+// ── WiFi ──
+$('wifiBtn').onclick=function(){
+  var ssid=$('wifiSsid').value.trim();
+  if(!ssid){$('wifiStatus').textContent='SSID 必填';return}
+  if(!confirm('确认修改 WiFi 为「'+ssid+'」？设备将保存并重启'))return;
+  $('wifiStatus').textContent='已发送 WiFi 配置，设备保存后重启（换网后回执不可达）';
+  send({type:'wifi_config',ssid:ssid,pass:$('wifiPass').value});
+};
+
+// ── Token ──
+$('tokenCfgBtn').onclick=function(){
+  var nt=$('tokenCfg').value.trim();
+  if(!nt){$('tokenCfgStatus').textContent='请输入新 Token';return}
+  if(!confirm('确认修改设备 Token？\n修改后需同步更新服务器 .env 的 RELAY_TOKEN 并重启 relay，否则设备将无法连接。'))return;
+  $('tokenCfgStatus').textContent='已发送，设备写入后重连（若服务器未同步新 Token 会断开）';
+  send({type:'token_config',token:nt});
+};
+</script>
+</body>
+</html>

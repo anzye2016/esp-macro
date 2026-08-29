@@ -1,0 +1,7 @@
+## IDF Component Manager Manifest File
+dependencies:
+  ## Required IDF version
+  idf:
+    version: '>=4.1.0'
+  espressif/esp_websocket_client: '^1.8.0'
+  espressif/esp_tinyusb: '~1.7.6'

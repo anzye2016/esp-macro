@@ -1,0 +1,254 @@
+#include "usb_hid.h"
+#include <string.h>
+#include "esp_log.h"
+#include "tinyusb.h"
+#include "class/hid/hid_device.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+
+static const char *TAG = "HID";
+static QueueHandle_t kbd_queue = NULL;
+static QueueHandle_t mouse_queue = NULL;
+
+typedef struct { uint8_t mod; uint8_t key; uint8_t seq; } kbd_msg_t;
+typedef struct { uint8_t btn; int8_t x; int8_t y; int8_t w; uint8_t hold; } mouse_msg_t;
+
+#define TUSB_DESC_TOTAL_LEN  (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN * 2)
+
+static const uint8_t kbd_report_desc[] = {
+    TUD_HID_REPORT_DESC_KEYBOARD()
+};
+
+static const uint8_t mouse_report_desc[] = {
+    TUD_HID_REPORT_DESC_MOUSE()
+};
+
+static const char *hid_string_descriptor[] = {
+    (char[]){0x09, 0x04},
+    "ESP32",
+    "ESP32 KBD + MOUSE",
+    "123456",
+};
+
+static const uint8_t hid_configuration_descriptor[] = {
+    TUD_CONFIG_DESCRIPTOR(1, 2, 0, TUSB_DESC_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+    TUD_HID_DESCRIPTOR(0, 0, HID_ITF_PROTOCOL_KEYBOARD, sizeof(kbd_report_desc), 0x81, 16, 10),
+    TUD_HID_DESCRIPTOR(1, 0, false, sizeof(mouse_report_desc), 0x82, 8, 10),
+};
+
+uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
+{
+    return (instance == 0) ? kbd_report_desc : mouse_report_desc;
+}
+
+uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t *buffer, uint16_t reqlen)
+{
+    return 0;
+}
+
+void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer, uint16_t bufsize)
+{
+}
+
+static void tusb_device_task(void *arg)
+{
+    while (1) { tud_task(); }
+}
+
+/* 主机睡眠挂起时发 resume 并等待总线恢复，避免唤醒瞬间报告丢失 */
+static void wake_host(void)
+{
+    if (!tud_suspended()) return;
+    tud_remote_wakeup();
+    for (int i = 0; i < 50; i++) {
+        if (!tud_suspended()) break;
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
+
+/* 键盘报告：发送失败(端点忙)时重试直到成功，保证按下/释放都送达 */
+static void kbd_report(uint8_t mod, const uint8_t *keys)
+{
+    int tries = 0;
+    while (!tud_hid_n_keyboard_report(0, 0, mod, keys) && tries++ < 100) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    if (tries > 100) ESP_LOGW(TAG, "kbd report drop (busy)");
+}
+
+/* 鼠标报告：发送失败(端点忙)时重试直到成功 */
+static void mouse_report(uint8_t btn, int8_t x, int8_t y, int8_t w)
+{
+    int tries = 0;
+    while (!tud_hid_n_mouse_report(1, 0, btn, x, y, w, 0) && tries++ < 100) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    if (tries > 100) ESP_LOGW(TAG, "mouse report drop (busy)");
+}
+
+static uint8_t name_to_keycode(const char *name)
+{
+    if (!name || !*name) return 0;
+    static const struct { const char *n; uint8_t c; } map[] = {
+        {"0",HID_KEY_0},{"1",HID_KEY_1},{"2",HID_KEY_2},{"3",HID_KEY_3},
+        {"4",HID_KEY_4},{"5",HID_KEY_5},{"6",HID_KEY_6},{"7",HID_KEY_7},
+        {"8",HID_KEY_8},{"9",HID_KEY_9},
+        {"-",HID_KEY_MINUS},{"=",HID_KEY_EQUAL},{"[",HID_KEY_BRACKET_LEFT},
+        {"]",HID_KEY_BRACKET_RIGHT},{"\\",HID_KEY_BACKSLASH},{";",HID_KEY_SEMICOLON},
+        {"'",HID_KEY_APOSTROPHE},{",",HID_KEY_COMMA},{"." ,HID_KEY_PERIOD},
+        {"/",HID_KEY_SLASH},{"`",HID_KEY_GRAVE},
+        {"left",HID_KEY_ARROW_LEFT},{"right",HID_KEY_ARROW_RIGHT},
+        {"up",HID_KEY_ARROW_UP},{"down",HID_KEY_ARROW_DOWN},
+        {"enter",HID_KEY_ENTER},{"esc",HID_KEY_ESCAPE},
+        {"backspace",HID_KEY_BACKSPACE},{"tab",HID_KEY_TAB},{"space",HID_KEY_SPACE},
+        {"del",HID_KEY_DELETE},{"capslock",HID_KEY_CAPS_LOCK},{"caps",HID_KEY_CAPS_LOCK},
+        {"home",HID_KEY_HOME},{"end",HID_KEY_END},
+        {"pgup",HID_KEY_PAGE_UP},{"pgdn",HID_KEY_PAGE_DOWN},
+        {"pageup",HID_KEY_PAGE_UP},{"pagedown",HID_KEY_PAGE_DOWN},
+        {"insert",HID_KEY_INSERT},{"menu",HID_KEY_MENU},
+        {"f1",HID_KEY_F1},{"f2",HID_KEY_F2},{"f3",HID_KEY_F3},{"f4",HID_KEY_F4},
+        {"f5",HID_KEY_F5},{"f6",HID_KEY_F6},{"f7",HID_KEY_F7},{"f8",HID_KEY_F8},
+        {"f9",HID_KEY_F9},{"f10",HID_KEY_F10},{"f11",HID_KEY_F11},{"f12",HID_KEY_F12},
+        {"f13",HID_KEY_F13},{"f14",HID_KEY_F14},{"f15",HID_KEY_F15},{"f16",HID_KEY_F16},
+        {"f17",HID_KEY_F17},{"f18",HID_KEY_F18},{"f19",HID_KEY_F19},{"f20",HID_KEY_F20},
+        {"f21",HID_KEY_F21},{"f22",HID_KEY_F22},{"f23",HID_KEY_F23},{"f24",HID_KEY_F24},
+    };
+    for (int i = 0; i < sizeof(map)/sizeof(map[0]); i++) {
+        if (strcmp(name, map[i].n) == 0) return map[i].c;
+    }
+    /* 单字符 a-z 才按字母映射；多字符未命中返回 0（避免 pgup→p 之类误映射） */
+    if (name[1] == '\0' && *name >= 'a' && *name <= 'z') return 0x04 + (*name - 'a');
+    return 0;
+}
+
+static void kbd_task(void *arg)
+{
+    kbd_msg_t m;
+    uint8_t zero[6] = {0};
+    while (1) {
+        if (xQueueReceive(kbd_queue, &m, portMAX_DELAY) != pdTRUE) continue;
+        if (!tud_mounted()) { ESP_LOGW(TAG, "USB not mounted"); continue; }
+        wake_host();
+        if (m.seq == 1) {
+            uint8_t k1[6] = {HID_KEY_ARROW_LEFT};
+            kbd_report(0, k1);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            kbd_report(0, zero);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            uint8_t k2[6] = {HID_KEY_ENTER};
+            kbd_report(0, k2);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            kbd_report(0, zero);
+        } else {
+            uint8_t k[6] = {m.key};
+            kbd_report(m.mod, k);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            kbd_report(0, zero);
+        }
+    }
+}
+
+static void mouse_task(void *arg)
+{
+    mouse_msg_t m;
+    uint8_t held = 0;
+    while (1) {
+        if (xQueueReceive(mouse_queue, &m, portMAX_DELAY) != pdTRUE) continue;
+        if (!tud_mounted()) { ESP_LOGW(TAG, "USB not mounted"); continue; }
+        wake_host();
+        if (m.hold == 1) {
+            held = m.btn;
+            mouse_report(held, 0, 0, 0);
+        } else if (m.hold == 2) {
+            held = 0;
+            mouse_report(0, 0, 0, 0);
+        } else if (m.btn) {
+            mouse_report(m.btn, m.x, m.y, m.w);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            mouse_report(0, 0, 0, 0);
+        } else {
+            mouse_report(held, m.x, m.y, m.w);
+        }
+    }
+}
+
+void usb_hid_init(void)
+{
+    const tinyusb_config_t tusb_cfg = {
+        .device_descriptor = NULL,
+        .string_descriptor = hid_string_descriptor,
+        .string_descriptor_count = sizeof(hid_string_descriptor) / sizeof(hid_string_descriptor[0]),
+        .external_phy = false,
+        .configuration_descriptor = hid_configuration_descriptor,
+    };
+    esp_err_t ret = tinyusb_driver_install(&tusb_cfg);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "tinyusb_driver_install failed: %s", esp_err_to_name(ret));
+        return;
+    }
+    kbd_queue = xQueueCreate(8, sizeof(kbd_msg_t));
+    mouse_queue = xQueueCreate(8, sizeof(mouse_msg_t));
+    xTaskCreatePinnedToCore(tusb_device_task, "tusb", 4096, NULL, 3, NULL, 1);
+    xTaskCreatePinnedToCore(kbd_task, "kbd", 2048, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(mouse_task, "mouse", 2048, NULL, 2, NULL, 0);
+    ESP_LOGI(TAG, "HID keyboard + mouse ready");
+}
+
+void usb_hid_send_key(uint8_t key)
+{
+    if (!kbd_queue) return;
+    kbd_msg_t m = { .mod = 0, .key = key };
+    xQueueSend(kbd_queue, &m, 0);
+}
+
+void usb_hid_uac_auth(void)
+{
+    if (!kbd_queue) return;
+    kbd_msg_t m = { .mod = 0, .key = 0, .seq = 1 };
+    xQueueSend(kbd_queue, &m, 0);
+}
+
+bool usb_hid_press_name(const char *name)
+{
+    if (!name || !*name) return false;
+    uint8_t mod = 0;
+    const char *key_name = name;
+    const char *p = name;
+    while (*p) {
+        const char *next = strchr(p, '+');
+        size_t seg_len = next ? (size_t)(next - p) : strlen(p);
+        if (seg_len == 4 && strncmp(p, "ctrl", 4) == 0)  mod |= 0x01;
+        else if (seg_len == 5 && strncmp(p, "shift", 5) == 0) mod |= 0x02;
+        else if (seg_len == 3 && strncmp(p, "alt", 3) == 0)   mod |= 0x04;
+        else if (seg_len == 3 && strncmp(p, "win", 3) == 0)   mod |= 0x08;
+        else { key_name = p; break; }
+        if (!next) { key_name = ""; break; }
+        p = next + 1;
+    }
+    if (!*key_name) {
+        if (mod && kbd_queue) {
+            kbd_msg_t m = { .mod = mod, .key = 0 };
+            xQueueSend(kbd_queue, &m, 0);
+            return true;
+        }
+        return false;
+    }
+    char key_buf[16];
+    size_t knlen = strlen(key_name);
+    if (knlen >= sizeof(key_buf)) return false;
+    memcpy(key_buf, key_name, knlen + 1);
+    uint8_t key = name_to_keycode(key_buf);
+    if (key == 0) return false;
+    if (!kbd_queue) return false;
+    kbd_msg_t m = { .mod = mod, .key = key };
+    xQueueSend(kbd_queue, &m, 0);
+    return true;
+}
+
+void usb_hid_mouse_report(uint8_t btn, int8_t x, int8_t y, int8_t w, uint8_t hold)
+{
+    if (!mouse_queue) return;
+    mouse_msg_t m = { .btn = btn, .x = x, .y = y, .w = w, .hold = hold };
+    xQueueSend(mouse_queue, &m, 0);
+}

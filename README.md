@@ -1,0 +1,82 @@
+# esp-macro — ESP32 局域网远程键鼠控制
+
+基于 **ESP32-S3** 的远程电脑控制设备：ESP32 作为 **USB HID 键鼠** 插入被控电脑，浏览器访问局域网网页即可远程控制键鼠、电源开关、OTA 升级。**无需公网服务器、无需域名和 HTTPS 证书**。
+
+```
+手机/浏览器 ──http://电脑IP:8766──► 局域网电脑 (relay.py) ◄──ws://电脑IP:8766── ESP32-S3 ──USB HID──► 被控电脑
+```
+
+## 使用方法
+
+### 1. 启动中继（局域网内一台电脑）
+
+```bash
+# Windows：直接双击 server/start.bat
+# 或手动：
+cd server
+pip install websockets
+RELAY_TOKEN=12345678 python3 relay.py --bind 0.0.0.0 --port 8766
+```
+
+浏览器访问 `http://<电脑局域网IP>:8766/` 即为控制面板（token 默认 `12345678`，可在 `.env` 或环境变量中修改）。
+
+### 2. 编译固件（ESP-IDF v5.4）
+
+> ⚠️ **编译前先修改 `main/main.c` 第 39 行的中继地址为你自己电脑的局域网 IP**（`localhost` 无效，ESP32 必须指向局域网内运行 relay 的电脑）：
+
+```c
+#define RELAY_URI   "ws://192.168.1.100:8766/"   /* ← 改成你的局域网 IP */
+```
+
+```bash
+idf.py set-target esp32s3
+idf.py build
+```
+
+### 3. 烧录并配网
+
+```bash
+python -m esptool --chip esp32s3 -b 460800 --before default_reset --after hard_reset \
+  write_flash --flash_mode dio --flash_size 16MB --flash_freq 80m \
+  0x0 build/bootloader/bootloader.bin \
+  0x8000 build/partition_table/partition-table.bin \
+  0xd000 build/ota_data_initial.bin \
+  0x10000 build/esp_macro.bin
+```
+
+首次启动设备会开放热点 **`ESP32-Setup-xxxx`**，手机连入后访问 `http://192.168.4.1/`，填写 WiFi、密码和 token（与中继的 `RELAY_TOKEN` 一致）。保存后自动连网注册，网页即可控制。
+
+> WiFi 和 token 保存在 ESP32 的 NVS 分区中，固件内不包含任何私密信息；之后 OTA 升级无需重新配网。
+
+## 硬件接线（电源控制）
+
+电源开关功能使用 **两个光耦 PC817B（DIP-4 封装）** 分别隔离控制主板的电源键和重启键，ESP32 与主板完全电气隔离：
+
+| 功能 | ESP32 GPIO | 限流电阻 | 拉高时长 | 模拟操作 |
+|:-----|:-----------|:---------|:---------|:---------|
+| 开机 PWR | **GPIO 9** | **330Ω**（串联） | 1200ms | 长按电源键 |
+| 重启 RST | **GPIO 10** | **470Ω**（串联） | 300ms | 短按重启键 |
+| USB | 原生 USB | — | — | 插入被控电脑，枚举为键盘+鼠标 |
+
+接线方式（每路相同，共两路）：
+
+```
+ESP32 GPIO9 ──[330Ω]──► 光耦① LED正极      光耦① 集电极 ──► 主板 PWR+ 跳线针
+ESP32 GND  ──────────► 光耦① LED负极      光耦① 发射极 ──► 主板 PWR- 跳线针
+
+ESP32 GPIO10 ─[470Ω]─► 光耦② LED正极      光耦② 集电极 ──► 主板 RST+ 跳线针
+ESP32 GND  ──────────► 光耦② LED负极      光耦② 发射极 ──► 主板 RST- 跳线针
+```
+
+- GPIO 输出高 → 光耦 LED 点亮 → 输出侧三极管导通 → 等效于按下主板对应按键
+- 输出侧直接并在主板 PWR/RST 跳线针上（注意 LED 正负极），与机箱开机键并联，互不影响
+- 两路电阻阻值不同：330Ω 提供较大电流确保可靠触发开机，470Ω 用于重启回路
+- 不需要电源控制功能可不接，网页按钮仅无回执
+
+> 引脚选型说明：GPIO 9/10 为纯 GPIO 无特殊功能；GPIO 12 被 Octal PSRAM 占用，GPIO 46 是 strap 引脚，均不可用。
+
+## 开源声明
+
+本项目基于 [MIT License](LICENSE) 开源。
+
+**免责声明**：本项目仅用于远程控制**你拥有或获授权操作**的电脑，请遵守当地法律法规，勿用于未授权访问。使用本项目产生的一切后果由使用者自行承担。
