@@ -40,6 +40,9 @@ static const char *TAG = "MACRO";
 #define RELAY_TOKEN     ""
 #define PWR_GPIO        GPIO_NUM_9    /* 主板开机：输出→光耦，拉高 1200ms 模拟长按 */
 #define RST_GPIO        GPIO_NUM_10   /* 主板重启：输出→光耦，拉高 300ms 模拟短按 */
+#define PWR_HOLD_MS     1200          /* 开机：短按电源键 */
+#define RST_HOLD_MS     300           /* 重启：短按重启键 */
+#define PWR_FORCE_MS    8000          /* 强制关机：长按电源键 8s（系统卡死；5s 可能只触发正常关机） */
 
 static EventGroupHandle_t wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
@@ -149,24 +152,30 @@ static void wifi_init(void)
     esp_wifi_set_ps(WIFI_PS_NONE);
 }
 
-/* ── 主板开机/重启：拉高 300ms 模拟按键（单任务串行，防并发 GPIO 竞争） ── */
+/* ── 主板开机/重启/强制关机：拉高指定时长模拟按键（单任务串行，防并发 GPIO 竞争） ── */
+typedef struct {
+    gpio_num_t pin;
+    uint32_t   ms;
+} pwr_pulse_t;
+
 static QueueHandle_t pwr_rst_queue = NULL;
 
 static void pwr_rst_task(void *arg)
 {
-    gpio_num_t pin;
+    pwr_pulse_t pulse;
     while (1) {
-        if (xQueueReceive(pwr_rst_queue, &pin, portMAX_DELAY) != pdTRUE) continue;
-        gpio_set_level(pin, 1);
-        vTaskDelay(pdMS_TO_TICKS(pin == PWR_GPIO ? 1200 : 300));
-        gpio_set_level(pin, 0);
+        if (xQueueReceive(pwr_rst_queue, &pulse, portMAX_DELAY) != pdTRUE) continue;
+        gpio_set_level(pulse.pin, 1);
+        vTaskDelay(pdMS_TO_TICKS(pulse.ms));
+        gpio_set_level(pulse.pin, 0);
     }
 }
 
-static void pwr_rst_trigger(gpio_num_t pin)
+static void pwr_rst_trigger(gpio_num_t pin, uint32_t ms)
 {
     if (!pwr_rst_queue) return;
-    if (xQueueSend(pwr_rst_queue, &pin, 0) != pdTRUE)
+    pwr_pulse_t pulse = { .pin = pin, .ms = ms };
+    if (xQueueSend(pwr_rst_queue, &pulse, 0) != pdTRUE)
         ESP_LOGW(TAG, "pwr_rst queue full, dropped pin %d", pin);
 }
 
@@ -218,11 +227,15 @@ static void on_text(const char *msg)
     } else if (strcmp(t, "pwr") == 0) {
         ESP_LOGW(TAG, "Power button trigger");
         ws_send_text("{\"type\":\"pwr_ack\",\"status\":\"ok\"}");
-        pwr_rst_trigger(PWR_GPIO);
+        pwr_rst_trigger(PWR_GPIO, PWR_HOLD_MS);
     } else if (strcmp(t, "rst") == 0) {
         ESP_LOGW(TAG, "Reset button trigger");
         ws_send_text("{\"type\":\"rst_ack\",\"status\":\"ok\"}");
-        pwr_rst_trigger(RST_GPIO);
+        pwr_rst_trigger(RST_GPIO, RST_HOLD_MS);
+    } else if (strcmp(t, "shutdown") == 0) {
+        ESP_LOGW(TAG, "Force shutdown (hold PWR %dms)", PWR_FORCE_MS);
+        ws_send_text("{\"type\":\"shutdown_ack\",\"status\":\"ok\"}");
+        pwr_rst_trigger(PWR_GPIO, PWR_FORCE_MS);
     } else if (strcmp(t, "wifi_config") == 0) {
         cJSON *s = cJSON_GetObjectItem(root, "ssid");
         cJSON *p = cJSON_GetObjectItem(root, "pass");
@@ -318,7 +331,7 @@ void app_main(void)
     gpio_config(&pwr_conf);
     gpio_set_level(PWR_GPIO, 0);
     gpio_set_level(RST_GPIO, 0);
-    pwr_rst_queue = xQueueCreate(4, sizeof(gpio_num_t));
+    pwr_rst_queue = xQueueCreate(4, sizeof(pwr_pulse_t));
     xTaskCreate(pwr_rst_task, "pwr_rst", 2048, NULL, 4, NULL);
 
     /* USB HID 键鼠 */

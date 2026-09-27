@@ -13,17 +13,19 @@ ESP32(USB HID) ↔ 网页(远程键鼠/电源/OTA/WiFi)
   不设置 RELAY_TOKEN 时无认证(仅本地/内网使用)
 
 认证(参考 intercom):
-  网页页面   -> nginx auth_basic 保护(部署时配置)
+  网页页面   -> 应用层登录: GET /login (X-Auth-Token 头) 校验 RELAY_TOKEN 后下发 HttpOnly 会话 Cookie，
+               未登录访问其它页面一律 302 到 login.html（nginx auth_basic 为外层防线）
   WebSocket  -> 应用层 token: register 时校验 RELAY_TOKEN
 
 协议:
   ESP32:  {"type":"register","device":"esp32_xxx","token":"..."} → {"type":"register_ack"}
   网页:   {"type":"register","user":"xxx","token":"..."} → {"type":"register_ack"}
-  转发:   {"type":"hid_key"|"hid_mouse"|"pwr"|"rst"|"ota"|"wifi_config", "device":"esp32_xxx", ...}
+  转发:   {"type":"hid_key"|"hid_mouse"|"pwr"|"rst"|"shutdown"|"ota"|"wifi_config", "device":"esp32_xxx", ...}
 """
 
 import argparse
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -53,6 +55,33 @@ def _load_env():
 
 _load_env()
 RELAY_TOKEN = os.environ.get("RELAY_TOKEN", "").strip()
+
+COOKIE_NAME = "macro_token"
+SESSION_MAX_AGE = 24 * 60 * 60   # 网页会话有效期 24h
+
+
+def _cookie(request, name):
+    """从请求头解析指定 Cookie 值，不存在时返回空串。"""
+    for part in request.headers.get("Cookie", "").split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == name:
+            return v
+    return ""
+
+
+def _http_login(request, peer_ip=""):
+    """应用层登录：校验 token 后下发会话 Cookie。失败写日志供 fail2ban 统计。"""
+    token = request.headers.get("X-Auth-Token", "")
+    if RELAY_TOKEN and not hmac.compare_digest(token, RELAY_TOKEN):
+        ip = request.headers.get("x-real-ip", "") or peer_ip or "?"
+        print(f"[拒绝] invalid token from {ip}")
+        return Response(401, "Unauthorized",
+                        Headers({"Content-Type": "text/plain; charset=utf-8"}),
+                        b"invalid token")
+    return Response(200, "OK", Headers({
+        "Content-Type": "text/plain; charset=utf-8",
+        "Set-Cookie": f"{COOKIE_NAME}={RELAY_TOKEN}; Path=/; Max-Age={SESSION_MAX_AGE}; HttpOnly; SameSite=Strict",
+    }), b"ok")
 
 
 class RelayHub:
@@ -119,8 +148,8 @@ class ClientConn:
                     for u, c in list(self.hub.browsers.items()):
                         asyncio.create_task(c.send_json(data))
                 elif t == "hid_key" or t == "hid_uac" or t == "hid_mouse" \
-                        or t == "pwr" or t == "rst" or t == "ota" or t == "wifi_config" \
-                        or t == "token_config":
+                        or t == "pwr" or t == "rst" or t == "shutdown" or t == "ota" \
+                        or t == "wifi_config" or t == "token_config":
                     target = data.get("device", "")
                     for dev, c in list(self.hub.esp32s.items()):
                         if not target or dev == target:
@@ -211,8 +240,25 @@ async def main():
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return None
         path = request.path if request.path else "/"
+        path = path.split("?", 1)[0]   # 剥离查询串（style.css?v=… 不能被当作文件名）
         if path == "/" or path == "":
             path = "/index.html"
+
+        # 应用层登录 / 登出：强制先经登录页取得会话 Cookie
+        if path == "/login":
+            peer = conn.remote_address[0] if conn.remote_address else ""
+            return _http_login(request, peer)
+        if path == "/logout":
+            return Response(302, "Found", Headers({
+                "Location": "login.html",
+                "Set-Cookie": f"{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
+            }), b"")
+
+        # 登录页自身及其静态资源放行，其余必须携带有效会话
+        public = path in ("/login.html", "/style.css", "/favicon.ico", "/favicon.png")
+        if RELAY_TOKEN and not public and _cookie(request, COOKIE_NAME) != RELAY_TOKEN:
+            return Response(302, "Found", Headers({"Location": "login.html"}), b"")
+
         # 安全：只允许 web 目录内文件（relative_to 拒绝任何 ../ 逃逸）
         file = (Path(args.web) / path.lstrip("/")).resolve()
         try:

@@ -18,7 +18,7 @@ pip install websockets
 RELAY_TOKEN=12345678 python3 relay.py --bind 0.0.0.0 --port 8766
 ```
 
-浏览器访问 `http://<电脑局域网IP>:8766/` 即为控制面板（token 默认 `12345678`，可在 `.env` 或环境变量中修改）。
+浏览器访问 `http://<电脑局域网IP>:8766/` 会先进入登录页，输入 token（默认 `12345678`，可在 `.env` 或环境变量中修改）后进入控制面板。
 
 ### 2. 编译固件（ESP-IDF v5.4）
 

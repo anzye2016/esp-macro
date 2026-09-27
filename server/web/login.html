@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="ESP-MACRO 远程控制台登录">
+<meta name="theme-color" content="#f4f2ee">
+<title>登录 · ESP-MACRO</title>
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="icon" type="image/x-icon" href="favicon.ico">
+<link rel="apple-touch-icon" href="favicon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="login">
+<main class="login-card">
+  <p class="login-eyebrow">远程控制台</p>
+  <h1 class="login-brand">ESP-MACRO</h1>
+
+  <form id="loginForm" novalidate>
+    <div class="login-field">
+      <label for="token">访问 Token</label>
+      <input id="token" name="token" type="password" inputmode="text"
+             autocomplete="current-password" placeholder="••••••••" required autofocus>
+    </div>
+    <button id="submit" class="btn btn--primary" type="submit">登录</button>
+    <p id="err" class="login-err" role="alert" aria-live="polite"></p>
+  </form>
+</main>
+
+<script>
+(function () {
+  var form = document.getElementById('loginForm');
+  var input = document.getElementById('token');
+  var err = document.getElementById('err');
+  var submit = document.getElementById('submit');
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    err.textContent = '';
+    var token = input.value.trim();
+    if (!token) {
+      err.textContent = '请输入访问 Token。';
+      input.focus();
+      return;
+    }
+    submit.disabled = true;
+    submit.textContent = '验证中…';
+    fetch('login', { headers: { 'X-Auth-Token': token } })
+      .then(function (r) {
+        if (r.ok) {
+          // 会话 Cookie 由服务端下发；本地仅存 token 供 WebSocket 注册使用
+          localStorage.setItem('macro_token', token);
+          location.replace('./');
+          return;
+        }
+        submit.disabled = false;
+        submit.textContent = '登录';
+        if (r.status === 401) {
+          err.textContent = 'Token 无效，请重新输入。';
+          input.select();
+        } else {
+          err.textContent = '登录失败（HTTP ' + r.status + '），请稍后重试。';
+        }
+      })
+      .catch(function () {
+        submit.disabled = false;
+        submit.textContent = '登录';
+        err.textContent = '无法连接中继服务，请稍后重试。';
+      });
+  });
+})();
+</script>
+</body>
+</html>
