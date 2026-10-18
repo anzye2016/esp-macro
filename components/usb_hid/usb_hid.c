@@ -11,6 +11,26 @@ static const char *TAG = "HID";
 static QueueHandle_t kbd_queue = NULL;
 static QueueHandle_t mouse_queue = NULL;
 
+/* 键盘:只有"一次性按键"(按下 -> 50ms -> 释放,固件内部自己走完)。
+ *
+ * **故意没有 hold(按下/松开)字段** —— 键盘卡住比鼠标卡住危险得多:
+ *   - 卡住的字母会在桌面/游戏里无限重复;
+ *   - 卡住的 Ctrl/Shift 会让之后每一次操作都被修饰(Ctrl+点击、Ctrl+W 关窗口)。
+ *   而且 PC 侧救不回来:DeskBeam 只知道自己按过哪些键、不知道 ESP 按过什么,
+ *   只能去物理键盘上按一下那个键才行。
+ *
+ * 松开会丢的场景全是日常:浏览器被杀 / WiFi 断 / 中继重启 / ESP 重启 / 手机息屏。
+ * 所以 hold 型按键(方向键、空格、SHIFT、CTRL)一律走 DeskBeam 的
+ * key_down/key_up(它有三层释放:pagehide、切页、WS 断开时服务端补 key_up),
+ * ESP 只负责单发键 —— 而单发键按完由固件自己释放,结构上不可能卡住。
+ *
+ * 将来若一定要给键盘加 hold,**必须三层齐全,缺一不可**:
+ *   1) 固件:死手开关 —— 超过 ~1.5s 没收到"继续按住"的刷新就自动释放;
+ *   2) relay:记录每台设备当前按住的键,浏览器断开时补发 key_up
+ *      (照 relay.py 里 _release_holds 处理鼠标 hold 的做法);
+ *   3) 客户端:pagehide / visibilitychange / 切页时释放。
+ *   只做一层等于给自己埋雷。
+ */
 typedef struct { uint8_t mod; uint8_t key; uint8_t seq; } kbd_msg_t;
 typedef struct { uint8_t btn; int8_t x; int8_t y; int8_t w; uint8_t hold; } mouse_msg_t;
 

@@ -79,12 +79,20 @@ After=network.target
 
 [Service]
 Type=simple
+# relay.py 只做 WebSocket 转发（HID 在 ESP32 那侧），不需要任何特权，
+# 不要再用 User=root（2026-10-18 安全体检已把线上服务降到专用用户 macro）
+User=macro
+Group=macro
 WorkingDirectory=/opt/esp-macro
 ExecStart=/usr/bin/python3 /opt/esp-macro/relay.py --bind 0.0.0.0 --port 8766
 Restart=always
 RestartSec=5
-User=root
 EnvironmentFile=/opt/esp-macro/.env
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user.target

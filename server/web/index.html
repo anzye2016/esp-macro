@@ -611,6 +611,28 @@
     send({ type: 'token_config', token: nt });
   };
 
+  // ── 心跳:保持连接不被 nginx 的 proxy_read_timeout(默认 60s)掐断 ──
+  // 没有心跳时,页面挂着不动会被 nginx 掐断 -> onclose 3 秒后重连 -> 大约每分钟重连一次。
+  // relay 侧支持 {"type":"ping"} -> {"type":"pong"}。
+  setInterval(function () {
+    if (ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
+    }
+  }, 25000);
+
+  // ── 页面隐藏/卸载时释放鼠标 hold 锁存 ──
+  // dragOn 是开关式锁存(hold:1 / hold:2)。关掉页面时不发 hold:2,鼠标会一直按住。
+  // 这里做客户端侧的及时兜底;relay 侧还有看门狗(浏览器断开时补 hold:2)兜"没来得及发"的情况。
+  function releaseHold() {
+    if (ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify({ type: 'hid_mouse', btn: 0, hold: 2 })); } catch (e) {}
+    }
+  }
+  window.addEventListener('pagehide', releaseHold);
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') releaseHold();
+  });
+
   // ── 启动 ──
   setConn('连接中…', 'idle');
   connect();

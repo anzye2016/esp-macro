@@ -6,7 +6,7 @@ ESP32(USB HID) ↔ 网页(远程键鼠/电源/OTA/WiFi)
 
 用法:
   pip install websockets
-  relay.py [--port 8766] [--bind 0.0.0.0]
+  relay.py [--port 8765] [--bind 0.0.0.0]
 
 配置:
   server/.env  ->  RELAY_TOKEN=<token>  访问令牌(网页+ESP32 共用)
@@ -102,6 +102,7 @@ class ClientConn:
         self.hub = hub
         self.is_esp32 = False
         self.user = ""
+        self.devices = set()      # 这个浏览器下发过命令的设备(断开时用来清理 hold)
 
     async def send_json(self, data: dict):
         try:
@@ -117,6 +118,28 @@ class ClientConn:
             pass
         except Exception as e:
             print(f"[kick] close error: {e}")
+
+    async def _release_holds(self):
+        """浏览器断开时,把它用过的设备上的鼠标 hold 锁存放掉。
+
+        为什么需要:固件的 hold:1 是**持久状态**(held=btn 一直保持),只有 hold:2 才释放。
+        浏览器被系统杀进程、或网络断了不再连回来时,客户端那侧的 pagehide /
+        visibilitychange 兜不住 -> 鼠标会一直按住。客户端**下次连上**时会补一条
+        hold:2(esp-macro 网页和 DeskBeam 都这么做),但"不再连回来"那种只能靠这里。
+        幂等:固件收到 hold:2 只会 held=0 并补发一次释放报告,没有副作用。
+        """
+        if self.is_esp32 or not self.devices:
+            return
+        for dev in list(self.devices):
+            c = self.hub.esp32s.get(dev)
+            if not c:
+                continue
+            try:
+                await c.send_json({"type": "hid_mouse", "device": dev,
+                                   "btn": 0, "hold": 2})
+                print(f"[watchdog] 释放 {dev} 的鼠标按住状态(浏览器已断开)")
+            except Exception as e:
+                print(f"[watchdog] 释放 {dev} 失败: {e}")
 
     async def handle(self):
         try:
@@ -153,10 +176,16 @@ class ClientConn:
                     target = data.get("device", "")
                     for dev, c in list(self.hub.esp32s.items()):
                         if not target or dev == target:
+                            self.devices.add(dev)     # 记下来,断开时清理 hold
                             asyncio.create_task(c.send_json(data))
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:
+            # 先把鼠标"按住"状态放掉,再摘掉连接
+            try:
+                await self._release_holds()
+            except Exception as e:
+                print(f"[watchdog] error: {e}")
             self.hub.remove(self)
             print(f"[断开] {self.user or self.ws.remote_address}")
 
@@ -222,7 +251,7 @@ async def client_handler(ws, hub: RelayHub):
 
 async def main():
     parser = argparse.ArgumentParser(description="esp-macro HID relay")
-    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--bind", type=str, default="0.0.0.0", help="绑定地址(部署时用 127.0.0.1)")
     parser.add_argument("--web", type=str, default=str(WEB_DIR), help="web 页面目录")
     args = parser.parse_args()
@@ -289,6 +318,12 @@ async def main():
         lambda ws: client_handler(ws, hub),
         args.bind, args.port,
         process_request=http_handler,
+        # 死连接检测:websockets 默认 ping_interval=20s/ping_timeout=20s,
+        # 也就是"浏览器静默断网"要 20-40s 才被发现,期间看门狗不会触发、鼠标还按着。
+        # 这里改成 10/10 -> 10-20s 发现。没有用更激进的 5/5:ESP32 在 WiFi 上偶发
+        # 延迟时可能来不及回 pong 而被踢,虽然固件会自动重连(3s),但会抖。
+        ping_interval=10,
+        ping_timeout=10,
     ):
         await asyncio.get_running_loop().create_future()
 
