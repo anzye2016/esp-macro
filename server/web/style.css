@@ -369,6 +369,18 @@ input[type="password"] { font-family: var(--mono); letter-spacing: .04em; }
 .keygrid button:active { transform: translateY(0) scale(.96); }
 .keygrid button[data-dir] { color: var(--muted); background: var(--surface-2); }
 
+/* ---------- 锁屏解锁 ---------- */
+.unlock-row { margin-top: 12px; gap: 6px; }
+.unlock-row .inline-field { flex: 1 1 150px; }
+.check {
+  display: inline-flex; align-items: center; gap: .35rem;
+  font-size: .76rem; color: var(--muted); white-space: nowrap;
+  cursor: pointer; user-select: none; -webkit-user-select: none;
+}
+.check input[type="checkbox"] {
+  width: auto; margin: 0; padding: 0; accent-color: var(--ink); cursor: pointer;
+}
+
 /* ---------- 鼠标 ---------- */
 .mouse-grid {
   display: grid;

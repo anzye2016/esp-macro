@@ -98,6 +98,9 @@ ProtectHome=yes
 WantedBy=multi-user.target
 ```
 
+> 需要先建用户：`useradd -r -s /usr/sbin/nologin -d /opt/esp-macro macro`，
+> 并保证 `chown -R root:macro /opt/esp-macro && chmod 640 /opt/esp-macro/.env`。
+
 ```bash
 systemctl enable --now macro-lan.service
 ```

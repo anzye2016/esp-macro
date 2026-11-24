@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="ESP-MACRO 鼠标连点：按设定间隔重复触发鼠标左键/右键（按下→松开）">
+<meta name="theme-color" content="#f4f2ee">
+<title>ESP-MACRO · 鼠标连点</title>
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="icon" type="image/x-icon" href="favicon.ico">
+<style>
+/* 自包含样式：本页由 nginx 静态直出（/macro/style.css 仍需 basic auth，不能外链） */
+:root {
+  --bg: #f4f2ee;
+  --surface: #ffffff;
+  --surface-2: #eeece6;
+  --surface-3: #e7e4dc;
+  --border: #e5e1d8;
+  --border-strong: #d1ccc0;
+  --text: #191917;
+  --muted: #787672;
+  --faint: #a8a49c;
+  --ink: #191917;
+  --ok: #3f6b45;
+  --ok-bg: #e7efe6;
+  --err: #a83a37;
+  --err-bg: #f7e6e5;
+  --radius: 14px;
+  --radius-sm: 9px;
+  --radius-xs: 6px;
+  --shadow-hover: 0 1px 2px rgba(35, 30, 20, .04), 0 14px 34px -22px rgba(35, 30, 20, .35);
+  --ease: cubic-bezier(.16, 1, .3, 1);
+  --font: "SF Pro Display", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --container: 1120px;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100dvh;
+  padding: 0 clamp(14px, 3vw, 36px) clamp(40px, 8vw, 96px);
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--text);
+  background:
+    radial-gradient(140% 90% at 50% -20%, rgba(255, 255, 255, .9), transparent 55%),
+    radial-gradient(120% 60% at 100% 0%, rgba(120, 100, 60, .045), transparent 60%),
+    var(--bg);
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; border-radius: var(--radius-xs); }
+[hidden] { display: none !important; }
+
+.skip-link {
+  position: absolute; left: -9999px; top: 0; z-index: 20;
+  padding: .6rem 1rem; background: var(--ink); color: #fff;
+  border-radius: 0 0 var(--radius-sm) 0; text-decoration: none;
+}
+.skip-link:focus { left: 0; }
+
+/* ---------- 顶栏 ---------- */
+.topbar {
+  position: sticky; top: 0; z-index: 10;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 1rem; max-width: var(--container); margin: 0 auto;
+  padding: .85rem 0 .7rem;
+  background: linear-gradient(var(--bg) 62%, rgba(244, 242, 238, 0));
+  backdrop-filter: saturate(1.1) blur(6px);
+}
+.brand-wrap { display: flex; align-items: center; gap: .7rem; min-width: 0; }
+.brand-mark { width: 9px; height: 9px; border-radius: 2px; background: var(--ink); transform: rotate(45deg); flex: 0 0 auto; }
+.brand {
+  margin: 0; font-family: var(--mono); font-size: .82rem; font-weight: 600;
+  letter-spacing: .26em; text-transform: uppercase; white-space: nowrap;
+}
+.topbar-actions { display: flex; align-items: center; gap: .55rem; }
+.chip {
+  display: inline-flex; align-items: center; gap: .45rem;
+  padding: .28rem .7rem; font-family: var(--mono); font-size: .72rem;
+  letter-spacing: .02em; color: var(--muted); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 999px; white-space: nowrap;
+}
+.chip .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); transition: background 200ms var(--ease); }
+.chip[data-state="on"] { color: var(--text); border-color: var(--border-strong); }
+.chip[data-state="on"] .dot { background: var(--ok); }
+.chip[data-state="off"] .dot { background: var(--err); }
+
+/* ---------- 提示 ---------- */
+.notice {
+  max-width: var(--container); margin: 0 auto .25rem;
+  padding: .65rem .9rem; font-size: .84rem;
+  color: var(--err); background: var(--err-bg); border-radius: var(--radius-sm);
+}
+
+/* ---------- 栅格 / 面板 ---------- */
+.console {
+  max-width: var(--container); margin: 0 auto; padding-top: 1.1rem;
+  display: grid; grid-template-columns: repeat(12, 1fr); gap: 14px;
+}
+.col-5 { grid-column: span 5; }
+.col-7 { grid-column: span 7; }
+.panel {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: clamp(18px, 2.2vw, 24px);
+  transition: box-shadow 240ms var(--ease), border-color 240ms var(--ease);
+}
+.panel:hover { box-shadow: var(--shadow-hover); border-color: var(--border-strong); }
+.panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: .75rem; margin-bottom: 1.05rem; }
+.panel-title {
+  margin: 0; font-family: var(--mono); font-size: .72rem; font-weight: 500;
+  letter-spacing: .16em; text-transform: uppercase; color: var(--muted);
+}
+.panel-idx { font-family: var(--mono); font-size: .68rem; color: var(--faint); letter-spacing: .08em; }
+
+.status {
+  margin: .6rem 0 0; min-height: 1.1rem; font-family: var(--mono);
+  font-size: .72rem; line-height: 1.5; color: var(--muted); word-break: break-word;
+}
+.status.ok { color: var(--ok); }
+.status.err { color: var(--err); }
+.status:empty { margin-top: 0; }
+
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.row + .row { margin-top: .6rem; }
+.grow { flex: 1 1 220px; min-width: 0; width: auto; }
+
+/* ---------- 表单 ---------- */
+input, select {
+  width: 100%; font-family: inherit; font-size: .92rem; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: .58rem .7rem;
+  transition: border-color 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+input:hover, select:hover { border-color: var(--border-strong); }
+input:focus, select:focus { outline: none; border-color: var(--ink); box-shadow: 0 0 0 3px rgba(25, 25, 23, .07); }
+select { appearance: none; cursor: pointer; }
+input[type="password"] { font-family: var(--mono); letter-spacing: .04em; }
+.inline-field { flex: 1 1 160px; min-width: 0; }
+
+/* ---------- 按钮 ---------- */
+.btn {
+  font-family: inherit; font-size: .88rem; line-height: 1.2;
+  padding: .6rem 1.05rem; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); background: var(--surface);
+  color: var(--text); cursor: pointer; user-select: none; -webkit-user-select: none;
+  transition: background 180ms var(--ease), border-color 180ms var(--ease),
+    color 180ms var(--ease), transform 110ms var(--ease);
+}
+.btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
+.btn:active { transform: scale(.975); }
+.btn:disabled { opacity: .45; cursor: not-allowed; transform: none; }
+
+/* 大开关 */
+.toggle {
+  width: 100%; font-family: var(--mono); font-size: 1.02rem;
+  letter-spacing: .18em; text-transform: uppercase; padding: 1.05rem 1rem;
+}
+.toggle[aria-pressed="true"] { background: var(--err); border-color: var(--err); color: #fff; }
+.toggle[aria-pressed="true"]:hover { background: #93322f; border-color: #93322f; }
+
+/* 计数格 */
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 1rem; }
+.stat { background: var(--surface-2); border-radius: var(--radius-sm); padding: .7rem .8rem; min-width: 0; }
+.stat-k {
+  display: block; font-family: var(--mono); font-size: .64rem; letter-spacing: .12em;
+  text-transform: uppercase; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.stat-v {
+  display: block; margin-top: .18rem; font-family: var(--mono); font-size: 1.06rem;
+  color: var(--text); font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.hint { margin: .9rem 0 0; font-size: .8rem; line-height: 1.65; color: var(--muted); }
+.hint strong { color: var(--text); font-weight: 600; }
+
+@media (max-width: 900px) {
+  .col-5, .col-7 { grid-column: 1 / -1; }
+}
+@media (max-width: 600px) {
+  body { font-size: 14px; }
+  .topbar { padding-top: .75rem; }
+  .brand { letter-spacing: .16em; font-size: .74rem; }
+  .stats { grid-template-columns: 1fr 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .001ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: .001ms !important;
+  }
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#run">跳到运行面板</a>
+
+<header class="topbar">
+  <div class="brand-wrap">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <h1 class="brand">ESP-MACRO · 鼠标连点</h1>
+  </div>
+  <div class="topbar-actions">
+    <span class="chip" id="connChip" data-state="idle" role="status" aria-live="polite">
+      <span class="dot" aria-hidden="true"></span>
+      <span id="connText">未连接</span>
+    </span>
+  </div>
+</header>
+
+<div id="notice" class="notice" role="alert" hidden></div>
+
+<main id="run" class="console">
+
+  <section class="panel col-5">
+    <div class="panel-head">
+      <h2 class="panel-title">设备与节拍</h2>
+      <span class="panel-idx">01</span>
+    </div>
+
+    <div class="row">
+      <select id="device" class="grow" aria-label="目标设备"></select>
+    </div>
+    <p class="status" id="devStatus"></p>
+
+    <div class="row">
+      <label class="grow">
+        <span class="stat-k">按键（左键会真的点下去）</span>
+        <select id="btn" aria-label="鼠标按键">
+          <option value="right">右键</option>
+          <option value="left">左键</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="row">
+      <label class="grow">
+        <span class="stat-k">间隔（毫秒）</span>
+        <input id="ms" type="number" inputmode="numeric" min="50" max="60000" step="10" value="300" aria-label="间隔毫秒">
+      </label>
+      <label class="grow">
+        <span class="stat-k">自动停止（秒，0=不限）</span>
+        <input id="sec" type="number" inputmode="numeric" min="0" max="86400" step="30" value="0" aria-label="自动停止秒数">
+      </label>
+    </div>
+    <div class="row">
+      <label class="grow">
+        <span class="stat-k">按住时长（毫秒，0=固件默认 50ms）</span>
+        <input id="hold" type="number" inputmode="numeric" min="0" max="2000" step="10" value="0" aria-label="按住时长毫秒">
+      </label>
+    </div>
+    <div class="row">
+      <label class="grow">
+        <span class="stat-k">计时位置（游戏里用「服务器」）</span>
+        <select id="timer" aria-label="计时位置">
+          <option value="server">服务器（后台/全屏游戏也准）</option>
+          <option value="browser">浏览器（旧方式，后台会降频）</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="row" id="tokenRow" hidden>
+      <input id="token" type="password" class="inline-field" autocomplete="current-password"
+             placeholder="RELAY_TOKEN" aria-label="RELAY_TOKEN">
+      <button id="tokenBtn" class="btn" type="button">保存并连接</button>
+    </div>
+    <p class="status" id="tokenStatus"></p>
+  </section>
+
+  <section class="panel col-7">
+    <div class="panel-head">
+      <h2 class="panel-title">运行</h2>
+      <span class="panel-idx">02</span>
+    </div>
+
+    <button id="toggle" class="btn toggle" type="button" aria-pressed="false">开始</button>
+
+    <div class="stats">
+      <div class="stat">
+        <span class="stat-k">已发送</span>
+        <span class="stat-v" id="stSent">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-k">运行时长</span>
+        <span class="stat-v" id="stTime">0:00</span>
+      </div>
+      <div class="stat">
+        <span class="stat-k">实测间隔</span>
+        <span class="stat-v" id="stGap">—</span>
+      </div>
+      <div class="stat">
+        <span class="stat-k">最大间隔</span>
+        <span class="stat-v" id="stMax">—</span>
+      </div>
+    </div>
+
+    <p class="status" id="runStatus"></p>
+
+    <p class="hint">
+      每次触发 = 鼠标<strong>按下 → 保持 → 松开</strong>（左键 / 右键可选）。按住填 0 用固件默认 50ms；填 &gt;0 由 relay 显式发「按下/松开」两条指令。
+      <br><strong>计时位置</strong>：默认「服务器」——由 relay 计时，浏览器被游戏盖住/最小化都不影响。
+      实测「浏览器」计时在后台会掉到 1000ms 以上（这次测到最大 19 秒），游戏里别用。
+      <br>按 <strong>Esc</strong> 或点「停止」即可停；关页面、设备掉线、到达时限也会自动停。
+      <br>右键会在被控电脑上弹系统菜单；<strong>左键会真的点下去</strong>——鼠标停在哪就点哪，别对着会出事的界面开。
+    </p>
+  </section>
+
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var TOKEN_KEY = 'macro_token';
+  var DEV_KEY = 'macro_device';
+  var MS_KEY = 'rclick_ms';
+  var SEC_KEY = 'rclick_sec';
+  var HOLD_KEY = 'rclick_hold';
+  var TIMER_KEY = 'rclick_timer';
+  var BTN_KEY = 'rclick_btn';
+
+  var REASON = {
+    time_up: '到时间了', browser_gone: '页面连接断开',
+    device_offline: '设备掉线', stopped: '已停止', error: '出错'
+  };
+
+  // 参数优先取 #hash（不进服务端日志/nginx access.log），再退回 ?query
+  var hash = new URLSearchParams((location.hash || '').replace(/^#/, ''));
+  var query = new URLSearchParams(location.search || '');
+  function param(name) {
+    var v = hash.get(name);
+    if (v === null || v === '') v = query.get(name);
+    return v || '';
+  }
+  function clampInt(v, lo, hi, dflt) {
+    var n = parseInt(v, 10);
+    if (isNaN(n)) n = dflt;
+    return Math.min(hi, Math.max(lo, n));
+  }
+  function $(id) { return document.getElementById(id); }
+
+  var token = param('token') || localStorage.getItem(TOKEN_KEY) || '';
+  var wantDevice = param('device') || '';
+  // relay 的 WS 端点默认取本页所在目录：公网版是 /macro/，局域网单体 relay 是 /。
+  // 需要时可用 ?ws= 覆盖。
+  var wsPath = param('ws') || location.pathname.replace(/[^/]*$/, '');
+  if (!wsPath) wsPath = '/';
+  var autoStart = param('auto') === '1' || param('auto') === 'true';
+  var running = false, ws = null, timer = null;
+  var sent = 0, skipped = 0, startedAt = 0, lastTick = 0, gaps = [], autoFired = false;
+  var maxGap = 0, holdMs = 0, pendingRelease = '';
+  var mode = 'server';                    // server = 服务器计时（游戏里用）/ browser = 网页计时
+  var serverSent = 0, serverElapsed = 0;
+  var btnBit = 2;                         // HID 位：左=1 右=2
+
+  // ── UI ──
+  function setChip(text, state) {
+    $('connText').textContent = text;
+    $('connChip').setAttribute('data-state', state || 'idle');
+  }
+  function notice(msg) {
+    var el = $('notice');
+    if (!msg) { el.hidden = true; el.textContent = ''; return; }
+    el.textContent = msg;
+    el.hidden = false;
+    clearTimeout(notice._t);
+    notice._t = setTimeout(function () { el.hidden = true; }, 8000);
+  }
+  function setStatus(id, text, kind) {
+    var el = $(id);
+    el.textContent = text;
+    el.classList.toggle('ok', kind === 'ok');
+    el.classList.toggle('err', kind === 'err');
+  }
+  function fmtTime(ms) {
+    var s = Math.floor(ms / 1000);
+    var m = Math.floor(s / 60), ss = s % 60, h = Math.floor(m / 60);
+    if (h) return h + ':' + String(m % 60).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
+    return m + ':' + String(ss).padStart(2, '0');
+  }
+  function renderStats() {
+    var s, el, gap, mx;
+    if (mode === 'server') {
+      // 服务器计时：数字来自 relay 的 rclick_status，间隔天然是设定值
+      s = serverSent;
+      el = serverElapsed;
+      gap = (serverSent > 1 && serverElapsed) ? Math.round(serverElapsed / (serverSent - 1)) + ' ms' : '—';
+      mx = '—';
+    } else {
+      s = sent;
+      el = running ? Date.now() - startedAt : 0;
+      if (gaps.length) {
+        var sum = 0;
+        for (var i = 0; i < gaps.length; i++) sum += gaps[i];
+        gap = Math.round(sum / gaps.length) + ' ms';
+      } else {
+        gap = '—';
+      }
+      mx = maxGap ? Math.round(maxGap) + ' ms' : '—';
+    }
+    $('stSent').textContent = String(s);
+    $('stTime').textContent = fmtTime(el);
+    $('stGap').textContent = gap;
+    $('stMax').textContent = mx;
+  }
+
+  // ── 设备列表 ──
+  function refreshDevices(devs) {
+    var sel = $('device'), cur = sel.value || wantDevice;
+    sel.innerHTML = '';
+    var list = devs.slice();
+    if (cur && list.indexOf(cur) < 0) list.unshift(cur);   // 链接指定的设备即便离线也留在列表
+    if (!list.length) {
+      var o = document.createElement('option');
+      o.value = '';
+      o.textContent = '（暂无在线设备）';
+      sel.appendChild(o);
+      setStatus('devStatus', '中继上还没有 ESP32 在线；设备连上后重新打开本页即可刷新', 'err');
+      return;
+    }
+    list.forEach(function (d) {
+      var opt = document.createElement('option');
+      opt.value = d;
+      opt.textContent = devs.indexOf(d) >= 0 ? d : d + '（未在线）';
+      sel.appendChild(opt);
+    });
+    if (cur && list.indexOf(cur) >= 0) sel.value = cur;
+    setStatus('devStatus', '在线 ' + devs.length + ' 台' + (devs.length ? '：' + devs.join('、') : ''), '');
+    maybeAutoStart();
+  }
+  $('device').onchange = function () {
+    localStorage.setItem(DEV_KEY, this.value);
+    maybeAutoStart();
+  };
+
+  // ── 发送 ──
+  function releaseHeld() {
+    if (!pendingRelease) return;
+    var dev = pendingRelease;
+    pendingRelease = '';
+    if (ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify({ type: 'hid_mouse', device: dev, btn: 0, x: 0, y: 0, w: 0, hold: 2 })); } catch (_) {}
+    }
+  }
+
+  function tick() {
+    if (!ws || ws.readyState !== 1) { skipped++; return; }
+    var dev = $('device').value;
+    if (!dev) return;
+    if (holdMs > 0) {
+      // 显式按住：hold:1 按下并保持，holdMs 后 hold:2 松开（按住太短的游戏里可调大）
+      ws.send(JSON.stringify({ type: 'hid_mouse', device: dev, btn: btnBit, x: 0, y: 0, w: 0, hold: 1 }));
+      pendingRelease = dev;
+      setTimeout(releaseHeld, holdMs);
+    } else {
+      // btnBit（左=1/右=2）：固件收到后自己走「按下 → 50ms → 松开」
+      ws.send(JSON.stringify({ type: 'hid_mouse', device: dev, btn: btnBit, x: 0, y: 0, w: 0 }));
+    }
+    sent++;
+    var now = performance.now();
+    if (lastTick) {
+      var g = now - lastTick;
+      gaps.push(g);
+      if (gaps.length > 20) gaps.shift();
+      if (g > maxGap) maxGap = g;
+    }
+    lastTick = now;
+    if (sent % 3 === 1) renderStats();   // UI 刷新做点节流
+  }
+
+  function start() {
+    if (running) return;
+    var dev = $('device').value;
+    if (!token) { showTokenRow('需要 RELAY_TOKEN 才能连接中继'); return; }
+    if (!dev) { notice('请先选择目标设备'); return; }
+    if (!ws || ws.readyState !== 1) { notice('还没连上中继，稍等一下再点开始'); return; }
+
+    var ms = clampInt($('ms').value, 50, 60000, 300);
+    var sec = clampInt($('sec').value, 0, 86400, 0);
+    var hold = clampInt($('hold').value, 0, 2000, 0);
+    if (hold >= ms) hold = Math.max(0, ms - 20);   // 按住不能压到下一次触发
+    var btnName = $('btn').value === 'left' ? 'left' : 'right';
+    btnBit = btnName === 'left' ? 1 : 2;
+    $('ms').value = ms;
+    $('sec').value = sec;
+    $('hold').value = hold;
+    holdMs = hold;
+    localStorage.setItem(MS_KEY, ms);
+    localStorage.setItem(SEC_KEY, sec);
+    localStorage.setItem(HOLD_KEY, hold);
+    localStorage.setItem(BTN_KEY, btnName);
+    localStorage.setItem(DEV_KEY, dev);
+
+    running = true;
+    sent = 0; skipped = 0; gaps = []; lastTick = 0; maxGap = 0;
+    serverSent = 0; serverElapsed = 0;
+    startedAt = Date.now();
+    $('toggle').textContent = '停止';
+    $('toggle').setAttribute('aria-pressed', 'true');
+    notice('');
+
+    var which = btnName === 'left' ? '左键' : '右键';
+    var detail = '每 ' + ms + ' ms 一次' + which + '（按住 ' + (hold || 50) + ' ms）' + (sec ? '，' + sec + ' 秒后自动停止' : '');
+    if (mode === 'server') {
+      ws.send(JSON.stringify({ type: 'rclick_start', device: dev, btn: btnBit,
+                               ms: ms, hold: hold, sec: sec }));
+      timer = setInterval(renderStats, 250);       // 只刷新时长，发送由服务器做
+      setStatus('runStatus', '运行中（服务器计时）：' + detail, 'ok');
+    } else {
+      timer = setInterval(function () {
+        tick();
+        if (sec && Date.now() - startedAt >= sec * 1000) { stop(); notice('已到设定的 ' + sec + ' 秒，自动停止。'); }
+      }, ms);
+      tick();
+      setStatus('runStatus', '运行中（浏览器计时）：' + detail, 'ok');
+    }
+    renderStats();
+  }
+
+  function stop(reason) {
+    if (timer) { clearInterval(timer); timer = null; }
+    // 用户主动停（没有 reason）才通知 relay；relay 自己报的停止不要再回一条
+    if (mode === 'server' && running && !reason && ws && ws.readyState === 1) {
+      try { ws.send(JSON.stringify({ type: 'rclick_stop', device: $('device').value })); } catch (_) {}
+    }
+    releaseHeld();
+    if (!running) { renderStats(); return; }
+    running = false;
+    $('toggle').textContent = '开始';
+    $('toggle').setAttribute('aria-pressed', 'false');
+    var n = mode === 'server' ? serverSent : sent;
+    setStatus('runStatus', '已停止' + (reason ? '（' + reason + '）' : '') + '，共发送 ' + n + ' 次' +
+      (mode === 'browser' && skipped ? '（另有 ' + skipped + ' 次因断线跳过）' : ''), '');
+    renderStats();
+  }
+
+  $('toggle').onclick = function () { running ? stop() : start(); };
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && running) { stop(); notice('已按 Esc 停止。'); }
+  });
+
+  // ── Token ──
+  function showTokenRow(msg) {
+    $('tokenRow').hidden = false;
+    setStatus('tokenStatus', msg || '', msg ? 'err' : '');
+    $('token').value = token;
+  }
+  $('tokenBtn').onclick = function () {
+    var t = $('token').value.trim();
+    if (!t) { setStatus('tokenStatus', '请输入 RELAY_TOKEN', 'err'); return; }
+    token = t;
+    localStorage.setItem(TOKEN_KEY, t);
+    $('tokenRow').hidden = true;
+    setStatus('tokenStatus', '已保存', 'ok');
+    connect();
+  };
+
+  // ── 连接 ──
+  function connect() {
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    if (ws) { try { ws.close(); } catch (_) {} }
+    ws = new WebSocket(proto + '//' + location.host + wsPath);
+
+    ws.onopen = function () {
+      setChip('验证中…', 'idle');
+      ws.send(JSON.stringify({ type: 'register', user: 'rclick', token: token }));
+    };
+    ws.onmessage = function (e) {
+      var d;
+      try { d = JSON.parse(e.data); } catch (_) { return; }
+      if (d.type === 'register_ack') {
+        setChip('已连接', 'on');
+        // 顺手放掉可能残留的按住状态（与主控制台一致）
+        ws.send(JSON.stringify({ type: 'hid_mouse', device: $('device').value || '', btn: 0, hold: 2 }));
+        // 断线期间 relay 已经把这个浏览器的连点任务停了，重连后恢复
+        if (running && mode === 'server' && $('device').value) {
+          ws.send(JSON.stringify({
+            type: 'rclick_start', device: $('device').value,
+            btn: $('btn').value === 'left' ? 1 : 2,
+            ms: clampInt($('ms').value, 50, 60000, 300),
+            hold: clampInt($('hold').value, 0, 2000, 0),
+            sec: clampInt($('sec').value, 0, 86400, 0)
+          }));
+          notice('与中继重连，已恢复服务器计时连点');
+        }
+        maybeAutoStart();
+      } else if (d.type === 'device_list') {
+        refreshDevices(d.devices || []);
+      } else if (d.type === 'rclick_status') {
+        if (d.device && d.device !== $('device').value) return;
+        if (d.state === 'running') {
+          serverSent = d.sent || 0;
+          serverElapsed = d.elapsed_ms || 0;
+          if (mode === 'server' && running) renderStats();
+        } else if (mode === 'server' && running) {
+          serverSent = d.sent || serverSent;
+          serverElapsed = d.elapsed_ms || serverElapsed;
+          stop(d.reason ? (REASON[d.reason] || d.reason) : '');
+        }
+      }
+    };
+    ws.onclose = function (e) {
+      ws = null;
+      if (e.code === 1008) {   // token 不对，别无限重连
+        stop();
+        setChip('Token 无效', 'off');
+        showTokenRow('Relay 拒绝了 Token，请重新填写');
+        return;
+      }
+      if (running) {
+        setChip('断线，重连中…', 'off');
+        setStatus('runStatus', '与中继断开，恢复后自动继续', 'err');
+      } else {
+        setChip('重连中…', 'off');
+      }
+      setTimeout(connect, 3000);
+    };
+  }
+
+  function maybeAutoStart() {
+    if (!autoStart || running || autoFired) return;
+    if (!token || !ws || ws.readyState !== 1) return;
+    if (!$('device').value) return;
+    autoFired = true;
+    start();
+  }
+
+  // ── 初始化 ──
+  $('ms').value = clampInt(param('ms') || localStorage.getItem(MS_KEY), 50, 60000, 300);
+  $('sec').value = clampInt(param('sec') || localStorage.getItem(SEC_KEY), 0, 86400, 0);
+  $('hold').value = clampInt(param('hold') || localStorage.getItem(HOLD_KEY), 0, 2000, 0);
+
+  mode = (param('timer') === 'browser' || localStorage.getItem(TIMER_KEY) === 'browser') ? 'browser' : 'server';
+  $('timer').value = mode;
+  $('timer').onchange = function () {
+    mode = this.value;
+    localStorage.setItem(TIMER_KEY, mode);
+    if (running) { stop(); notice('已切换计时位置并停止，请重新开始'); }
+    renderStats();
+  };
+
+  // 按键：左键 / 右键（默认右键，保持老行为）
+  var btnParam = param('btn');
+  var btnInit = (btnParam === 'left' || btnParam === '1') ? 'left'
+              : (btnParam === 'right' || btnParam === '2') ? 'right'
+              : (localStorage.getItem(BTN_KEY) === 'left' ? 'left' : 'right');
+  $('btn').value = btnInit;
+  $('btn').onchange = function () {
+    localStorage.setItem(BTN_KEY, this.value);
+    if (running) { stop(); notice('按键已切换并停止，请重新开始'); }
+  };
+
+  // 指定了设备就先放进去，设备列表回来后再补全
+  var preset = wantDevice || localStorage.getItem(DEV_KEY) || '';
+  if (preset) {
+    var opt = document.createElement('option');
+    opt.value = preset;
+    opt.textContent = preset;
+    $('device').appendChild(opt);
+    $('device').value = preset;
+  }
+
+  if (!token) {
+    showTokenRow('首次使用请填写 RELAY_TOKEN（与主控制台相同，填一次即可）');
+  }
+  connect();
+
+  // 页面在后台时，Chrome 会为“持有 Web Lock”的标签页豁免定时器降频
+  try {
+    if (navigator.locks && navigator.locks.request) {
+      navigator.locks.request('esp-macro-rclick', function () { return new Promise(function () {}); });
+    }
+  } catch (_) {}
+
+  // 关闭/离开页面时先把按住的按键松开，再断开
+  window.addEventListener('pagehide', function () {
+    releaseHeld();
+    if (ws) { try { ws.close(); } catch (_) {} }
+  });
+})();
+</script>
+</body>
+</html>

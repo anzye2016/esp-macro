@@ -1,5 +1,6 @@
 #include "provisioning.h"
 #include <string.h>
+#include <ctype.h>
 #include "esp_log.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
@@ -16,6 +17,10 @@ static httpd_handle_t s_server = NULL;
 static bool s_active = false;
 static TaskHandle_t s_dns_task = NULL;
 
+/* 页面与转义后的 SSID。httpd 默认单任务串行处理请求，用 static 避免占栈。*/
+static char s_page[2600];
+static char s_ssid_esc[200];
+
 static const char PAGE_TMPL[] =
 "<!DOCTYPE html>"
 "<html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width'>"
@@ -27,18 +32,22 @@ static const char PAGE_TMPL[] =
 "label{display:block;margin:10px 0 4px;font-size:13px;color:#999}"
 "input{width:100%%;padding:10px;background:#222;border:1px solid #444;color:#eee;font-size:15px;border-radius:4px}"
 "button{width:100%%;padding:12px;margin-top:16px;background:#4AF626;color:#000;border:none;font-size:15px;font-weight:bold;border-radius:4px;cursor:pointer}"
+".hint{margin-top:14px;font-size:12px;line-height:1.6;color:#777}"
 "</style></head>"
 "<body>"
 "<h1>WiFi 配置</h1>"
 "<form method='POST' action='/config'>"
 "<label>WiFi 名称 (SSID)</label>"
 "<input name='ssid' required value='%s'>"
-"<label>密码</label>"
-"<input name='pass' type='password' value='%s'>"
-"<label>Token（与服务器 RELAY_TOKEN 一致）</label>"
-"<input name='token' type='password' required value='%s'>"
+"<label>WiFi 密码（留空 = 保持不变）</label>"
+"<input name='pass' type='password' autocomplete='off' placeholder='留空保持不变'>"
+"<label>Token（与服务器 RELAY_TOKEN 一致；留空 = 保持不变）</label>"
+"<input name='token' type='password' autocomplete='off' placeholder='留空保持不变'>"
 "<button type='submit'>保存并连接</button>"
-"</form></body></html>";
+"</form>"
+"<p class='hint'>首次配置必须填 Token。密码与 Token 不会回显（避免热点上的人读走），"
+"只改其中一项时，其余留空即可保留原值。</p>"
+"</body></html>";
 
 static void url_decode(char *s)
 {
@@ -54,76 +63,171 @@ static void url_decode(char *s)
     *d = 0;
 }
 
-static const char *nvs_get_str_or(const char *ns, const char *key, const char *dflt)
+/* 读 NVS 字符串到调用者给的缓冲区。
+ *
+ * 旧实现 return 同一个 `static char buf[80]`，而 root_get_handler 是
+ * snprintf(page, TMPL, f(ssid), f(pass), f(token)) —— 三个参数指向同一块内存，
+ * 于是页面上三个输入框都显示"最后写入的那个值"（实测全是 relay token）。
+ */
+static void nvs_read_str(const char *ns, const char *key, char *dst, size_t size, const char *dflt)
 {
-    static char buf[80];
-    buf[0] = '\0';
+    if (size == 0) return;
+    dst[0] = '\0';
     nvs_handle_t nvs;
     if (nvs_open(ns, NVS_READONLY, &nvs) == ESP_OK) {
-        size_t len = sizeof(buf);
-        if (nvs_get_str(nvs, key, buf, &len) != ESP_OK) buf[0] = '\0';
+        size_t len = size;
+        if (nvs_get_str(nvs, key, dst, &len) != ESP_OK) dst[0] = '\0';
         nvs_close(nvs);
     }
-    return buf[0] ? buf : dflt;
+    if (!dst[0] && dflt && dflt[0]) {
+        strncpy(dst, dflt, size - 1);
+        dst[size - 1] = '\0';
+    }
+}
+
+/* 写进 value='...' 前转义：SSID/密码里出现 ' & < > " 会把属性截断甚至注入 HTML */
+static void html_attr_escape(const char *src, char *dst, size_t size)
+{
+    static const struct { char ch; const char *rep; } MAP[] = {
+        {'&', "&amp;"}, {'\'', "&#39;"}, {'"', "&quot;"}, {'<', "&lt;"}, {'>', "&gt;"},
+    };
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 6 < size; i++) {
+        const char *rep = NULL;
+        for (size_t k = 0; k < sizeof(MAP) / sizeof(MAP[0]); k++) {
+            if (MAP[k].ch == src[i]) { rep = MAP[k].rep; break; }
+        }
+        if (rep) {
+            size_t n = strlen(rep);
+            memcpy(dst + j, rep, n);
+            j += n;
+        } else {
+            dst[j++] = src[i];
+        }
+    }
+    dst[j] = '\0';
 }
 
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
-    /* 预填 NVS 已有的 ssid/pass/token，方便仅修正 token 时不必重输 */
-    char page[1600];
-    snprintf(page, sizeof(page), PAGE_TMPL,
-             nvs_get_str_or("wifi", "ssid", ""),
-             nvs_get_str_or("wifi", "pass", ""),
-             nvs_get_str_or("wifi", "token", ""));
+    /* 只回显 SSID；密码和 Token 不回显（开放热点上谁都能看页面源码） */
+    char ssid[33] = {0};
+    nvs_read_str("wifi", "ssid", ssid, sizeof(ssid), "");
+    html_attr_escape(ssid, s_ssid_esc, sizeof(s_ssid_esc));
+
+    snprintf(s_page, sizeof(s_page), PAGE_TMPL, s_ssid_esc);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_send(req, s_page, strlen(s_page));
+    return ESP_OK;
+}
+
+/* 从 application/x-www-form-urlencoded 里取字段：按 & 分段、按第一个 '=' 拆，
+ * 比 strstr("pass=") 稳（值里出现同名子串不会误命中）。 */
+static void form_get(const char *body, const char *key, char *out, size_t size)
+{
+    size_t klen = strlen(key);
+    const char *p = body;
+    out[0] = '\0';
+    while (p && *p) {
+        const char *amp = strchr(p, '&');
+        size_t seg = amp ? (size_t)(amp - p) : strlen(p);
+        if (seg > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            size_t n = seg - klen - 1;
+            if (n >= size) n = size - 1;
+            memcpy(out, v, n);
+            out[n] = '\0';
+            url_decode(out);
+            return;
+        }
+        p = amp ? amp + 1 : NULL;
+    }
+}
+
+static esp_err_t send_msg(httpd_req_t *req, const char *status, const char *msg)
+{
+    static char page[640];
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    snprintf(page, sizeof(page),
+             "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
+             "<meta name='viewport' content='width=device-width'></head>"
+             "<body style='font-family:sans-serif;background:#111;color:#eee;padding:20px'>"
+             "<h2>%s</h2><p><a style='color:#4AF626' href='/'>返回重新填写</a></p></body></html>",
+             msg);
     httpd_resp_send(req, page, strlen(page));
     return ESP_OK;
 }
 
+/* 提交时校验。AP 模式下设备没网，问不了 relay，只能做格式校验。 */
+static const char *token_problem(const char *t)
+{
+    size_t n = strlen(t);
+    if (n < 32 || n > 80)
+        return "Token 长度不对：应为 32~80 个字符（relay 的 RELAY_TOKEN 是 64 位十六进制）";
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)t[i];
+        if (!isalnum(c) && c != '.' && c != '_' && c != '-' && c != '~' && c != '+')
+            return "Token 含非法字符：只允许字母、数字和 . _ - ~ +";
+    }
+    return NULL;
+}
+
+static const char *pass_problem(const char *p)
+{
+    size_t n = strlen(p);
+    if (n == 0) return NULL;                 /* 留空 = 保持原密码 */
+    if (n >= 8 && n <= 63) return NULL;      /* WPA2 PSK 口令 */
+    if (n == 64) {                           /* 64 位十六进制 = 原始 PSK */
+        for (size_t i = 0; i < n; i++)
+            if (!isxdigit((unsigned char)p[i]))
+                return "WiFi 密码应为 8~63 个字符（或 64 位十六进制 PSK）";
+        return NULL;
+    }
+    return "WiFi 密码应为 8~63 个字符（或 64 位十六进制 PSK）";
+}
+
 static esp_err_t config_post_handler(httpd_req_t *req)
 {
-    char buf[512] = {0};
-    int ret = httpd_req_recv(req, buf, sizeof(buf) - 1);
-    if (ret <= 0) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad request");
-        return ESP_FAIL;
+    static char body[1024];
+    int total = 0;
+    while (total < (int)sizeof(body) - 1) {
+        int r = httpd_req_recv(req, body + total, sizeof(body) - 1 - total);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) break;
+        total += r;
     }
-    buf[ret] = 0;
-    char ssid[33] = {0}, pass[65] = {0}, token[80] = {0};
-    const char *s = strstr(buf, "ssid=");
-    const char *p = strstr(buf, "pass=");
-    const char *tk = strstr(buf, "token=");
-    if (s) {
-        s += 5;
-        const char *e = strchr(s, '&');
-        size_t n = e ? (size_t)(e - s) : strlen(s);
-        if (n >= sizeof(ssid)) n = sizeof(ssid) - 1;
-        memcpy(ssid, s, n);
-        url_decode(ssid);
-    }
-    if (p) {
-        p += 5;
-        const char *e = strchr(p, '&');
-        size_t n = e ? (size_t)(e - p) : strlen(p);
-        if (n >= sizeof(pass)) n = sizeof(pass) - 1;
-        memcpy(pass, p, n);
-        url_decode(pass);
-    }
-    if (tk) {
-        tk += 6;
-        size_t n = strlen(tk);
-        if (n >= sizeof(token)) n = sizeof(token) - 1;
-        memcpy(token, tk, n);
-        url_decode(token);
-    }
+    body[total] = '\0';
+    if (total <= 0) return send_msg(req, "400 Bad Request", "请求体为空");
+
+    char ssid[112] = {0}, pass[112] = {0}, token[112] = {0};
+    form_get(body, "ssid", ssid, sizeof(ssid));
+    form_get(body, "pass", pass, sizeof(pass));
+    form_get(body, "token", token, sizeof(token));
+
+    /* 留空 = 保持 NVS 里的旧值（页面已不再回显这两项） */
+    char cur[112];
     if (!ssid[0]) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ssid required");
-        return ESP_FAIL;
+        nvs_read_str("wifi", "ssid", cur, sizeof(cur), "");
+        if (!cur[0]) return send_msg(req, "400 Bad Request", "WiFi 名称不能为空");
+        snprintf(ssid, sizeof(ssid), "%s", cur);
+    }
+    if (!pass[0]) {
+        nvs_read_str("wifi", "pass", cur, sizeof(cur), "");
+        snprintf(pass, sizeof(pass), "%s", cur);
     }
     if (!token[0]) {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "token required");
-        return ESP_FAIL;
+        nvs_read_str("wifi", "token", cur, sizeof(cur), "");
+        if (!cur[0]) return send_msg(req, "400 Bad Request", "首次配置必须填写 Token");
+        snprintf(token, sizeof(token), "%s", cur);
     }
+
+    if (strlen(ssid) > 32) return send_msg(req, "400 Bad Request", "WiFi 名称太长：最多 32 字节");
+    const char *bad = pass_problem(pass);
+    if (bad) return send_msg(req, "400 Bad Request", bad);
+    bad = token_problem(token);
+    if (bad) return send_msg(req, "400 Bad Request", bad);
+
     nvs_handle_t nvs;
     if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
         nvs_set_str(nvs, "ssid", ssid);
@@ -132,8 +236,9 @@ static esp_err_t config_post_handler(httpd_req_t *req)
         nvs_commit(nvs);
         nvs_close(nvs);
     }
-    const char *ok = "<html><body><h1>OK, rebooting...</h1></body></html>";
-    httpd_resp_set_type(req, "text/html");
+    static const char ok[] = "<html><head><meta charset='UTF-8'></head>"
+                             "<body><h1>OK, rebooting...</h1></body></html>";
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_send(req, ok, strlen(ok));
     ESP_LOGW(TAG, "WiFi config saved, rebooting");
     vTaskDelay(pdMS_TO_TICKS(1000));

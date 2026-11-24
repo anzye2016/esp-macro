@@ -60,8 +60,19 @@
               title="按住左键拖动（toggle，再点释放）">拖拽</button>
       <button id="lockBtn" class="btn btn--key" type="button" title="Win+L 锁定系统">锁定</button>
       <button id="uacBtn" class="btn btn--key" type="button" title="UAC 提权确认">UAC</button>
-      <button id="jsBtn" class="btn btn--key" type="button" title="JS 开发者工具序列">JS</button>
     </div>
+
+    <div class="row unlock-row">
+      <input id="unlockPass" type="password" class="inline-field" placeholder="锁屏密码"
+             autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="锁屏密码">
+      <label class="check" title="勾选后密码输完自动按回车（本地账户需要；微软账户不用勾）">
+        <input id="unlockEnter" type="checkbox">
+        <span>回车</span>
+      </label>
+      <button id="unlockBtn" class="btn" type="button"
+              title="退格 → 等 5 秒 → 逐个输入密码（勾选则最后再按回车）">解锁</button>
+    </div>
+    <p id="unlockStatus" class="status"></p>
 
     <div class="dpad">
       <button id="wu" data-wheel="up" class="btn btn--key" type="button" title="滚轮向上（按住持续）">
@@ -397,25 +408,64 @@
     send({ type: 'hid_key', key: 'left' });
     setTimeout(function () { send({ type: 'hid_key', key: 'enter' }); }, 150);
   };
-  $('jsBtn').onclick = function () {
-    var seq = ['backspace', '0', '5', '1', '0', '2', '2'], i = 0;
+
+  // ── 锁屏解锁：退格 → 等 5 秒 → 逐个字符 →（本地账户）回车 ──
+  // 密码只留在内存/输入框里，不写 localStorage、不进日志、不回显。
+  var unlockBusy = false;
+  $('unlockBtn').onclick = function () {
+    if (unlockBusy) return;
+    var pass = $('unlockPass').value;
+    if (!pass) { setStatus('unlockStatus', '请输入锁屏密码', 'err'); return; }
+
+    var seq = [], bad = [];
+    for (var i = 0; i < pass.length; i++) {
+      var k = typeChar(pass[i]);
+      if (k === null) bad.push(pass[i]);
+      else seq.push(k);
+    }
+    if (bad.length) {   // 宁可整条不发，也不发半条密码把锁屏搞乱
+      setStatus('unlockStatus', '密码含不支持的字符：' + bad.join(' '), 'err');
+      return;
+    }
+
+    var withEnter = $('unlockEnter').checked;
+    var keys = ['backspace'].concat(seq);
+    if (withEnter) keys.push('enter');
+
+    var n = 0;
+    unlockBusy = true;
+    $('unlockBtn').disabled = true;
+    setStatus('unlockStatus', '已发退格，等 5 秒让锁屏界面就绪…', '');
     (function next() {
-      if (i >= seq.length) return;
-      send({ type: 'hid_key', key: seq[i++] });
-      setTimeout(next, i === 1 ? 5000 : 150);
+      if (n >= keys.length) {
+        unlockBusy = false;
+        $('unlockBtn').disabled = false;
+        setStatus('unlockStatus', '已发送 ' + keys.length + ' 键' +
+          (withEnter ? '（结尾回车）' : '') + '：退格 + 密码', 'ok');
+        return;
+      }
+      send({ type: 'hid_key', key: keys[n++] });
+      setTimeout(next, n === 1 ? 5000 : 150);
     })();
   };
 
   // ── 自动输入 ──
   var TYPE_SYM = {
-    ' ': 'space', '-': '-', '=': '=', '[': '[', ']': ']', '\\': '\\', ';': ';',
+    '-': '-', '=': '=', '[': '[', ']': ']', '\\': '\\', ';': ';',
     "'": "'", '`': '`', ',': ',', '.': '.', '/': '/', '\n': 'enter', '\t': 'tab'
+  };
+  // US 布局里要按住 Shift 的符号 → 对应的基础键
+  var SHIFT_SYM = {
+    '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8',
+    '(': '9', ')': '0', '_': '-', '+': '=', '{': '[', '}': ']', '|': '\\',
+    ':': ';', '"': "'", '<': ',', '>': '.', '?': '/', '~': '`'
   };
   function typeChar(ch) {
     if (ch === ' ') return 'space';
-    var c = ch.toLowerCase();
-    if (c >= 'a' && c <= 'z') return (ch >= 'A' && ch <= 'Z') ? 'shift+' + c : c;
-    if (c >= '0' && c <= '9') return c;
+    if (ch >= 'A' && ch <= 'Z') return 'shift+' + ch.toLowerCase();
+    if (ch >= 'a' && ch <= 'z') return ch;
+    if (ch >= '0' && ch <= '9') return ch;
+    if (SHIFT_SYM[ch]) return 'shift+' + SHIFT_SYM[ch];
     return TYPE_SYM[ch] || null;
   }
   $('typeBtn').onclick = function () {

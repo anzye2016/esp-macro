@@ -47,6 +47,9 @@ static const char *TAG = "MACRO";
 static EventGroupHandle_t wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
 static volatile bool s_auth_fail = false;
+/* 因 relay 拒绝 token(1008) 进配网：WiFi 本身是好的，别去重连/重启，
+ * 否则会变成「连上→重启→再被拒→再配网」的死循环，用户也没时间改 token。 */
+static bool s_prov_no_sta = false;
 
 /* ── WiFi 重连退避（时间戳驱动，避免 esp_timer stop/start 竞态） ── */
 #define WIFI_RETRY_BASE_MS   1000
@@ -84,7 +87,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
         xEventGroupSetBits(wifi_event_group, WIFI_CONNECTED_BIT);
         s_wifi_retry_ms = WIFI_RETRY_BASE_MS;
-        if (provisioning_is_active()) {
+        if (provisioning_is_active() && !s_prov_no_sta) {
             ESP_LOGW(TAG, "WiFi recovered during provisioning, rebooting...");
             vTaskDelay(pdMS_TO_TICKS(1000));
             esp_restart();
@@ -100,9 +103,14 @@ static void wifi_rssi_task(void *arg)
             ESP_LOGW(TAG, "AUTH_FAIL detected, entering provisioning");
             start_provisioning();
         }
-        /* WiFi 退避重连：断连后等退避时间到再 connect */
+        /* WiFi 退避重连：断连后等退避时间到再 connect。
+         *
+         * 配网期间（APSTA）也要重连：停电时路由器和 ESP32 一起重启，ESP 往往先
+         * 超时进配网；旧代码这里加了 !provisioning_is_active()，一旦进了配网就再也
+         * 不试原网络 —— 路由器起来后设备仍卡在 AP，只能人工断电。
+         * token 被拒(1008) 进配网的情况用 s_prov_no_sta 排除，避免重启死循环。 */
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
-        if (s_need_reconnect && !provisioning_is_active() &&
+        if (s_need_reconnect && !s_prov_no_sta &&
             (uint32_t)(now_ms - s_last_disconnect_ms) >= (uint32_t)s_wifi_retry_ms) {
             s_need_reconnect = false;
             ESP_LOGW(TAG, "WiFi retry connect (backoff %dms)", s_wifi_retry_ms);
@@ -305,6 +313,7 @@ static void on_ws_disconnect(int close_status)
     /* 1008 = relay 拒绝注册（token 缺失/错误/超时未注册）→ 进入配网让用户修正 */
     if (close_status == 1008 && !provisioning_is_active()) {
         ESP_LOGW(TAG, "register rejected, entering provisioning");
+        s_prov_no_sta = true;
         start_provisioning();
     }
 }

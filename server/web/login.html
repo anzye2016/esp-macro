@@ -50,7 +50,13 @@
         if (r.ok) {
           // 会话 Cookie 由服务端下发；本地仅存 token 供 WebSocket 注册使用
           localStorage.setItem('macro_token', token);
-          location.replace('./');
+          // 回到被拦截的那一页：next 是 relay 内部路径(/index.html、/rclick.html)，
+          // 而本应用挂在 nginx 的某个前缀下(/macro/)，所以必须用 './' 相对解析，
+          // 否则会跳到域名根路径 —— 那个路径没有站点，直接 404。
+          var next = new URLSearchParams(location.search).get('next') || '';
+          if (!/^\/(?![\/\\])/.test(next)) next = '';   // 只允许同源路径，防开放重定向
+          var target = './' + next.replace(/^\/+/, '');
+          location.replace(target + (location.hash || ''));
           return;
         }
         submit.disabled = false;
