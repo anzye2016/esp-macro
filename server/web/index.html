@@ -599,9 +599,14 @@
 
     function flush() {
       _accT = null;
-      if (_accX || _accY) {
-        send({ type: 'hid_mouse', x: _accX, y: _accY });
-        _accX = 0; _accY = 0;
+      var x = _accX, y = _accY;
+      _accX = 0; _accY = 0;
+      // 单条位移上限 ±127（固件 int8 报告），超出部分拆成多条，避免被截断丢距离
+      while (x || y) {
+        var sx = Math.max(-127, Math.min(127, x));
+        var sy = Math.max(-127, Math.min(127, y));
+        send({ type: 'hid_mouse', x: sx, y: sy });
+        x -= sx; y -= sy;
       }
     }
     function acc(dx, dy) {

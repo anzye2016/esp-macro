@@ -54,7 +54,8 @@ static const char *hid_string_descriptor[] = {
 static const uint8_t hid_configuration_descriptor[] = {
     TUD_CONFIG_DESCRIPTOR(1, 2, 0, TUSB_DESC_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
     TUD_HID_DESCRIPTOR(0, 0, HID_ITF_PROTOCOL_KEYBOARD, sizeof(kbd_report_desc), 0x81, 16, 10),
-    TUD_HID_DESCRIPTOR(1, 0, false, sizeof(mouse_report_desc), 0x82, 8, 10),
+    /* 鼠标端点 1ms 轮询（原来是 10ms）：触摸板整批移动时不必等 10ms 才能发下一条 */
+    TUD_HID_DESCRIPTOR(1, 0, false, sizeof(mouse_report_desc), 0x82, 8, 1),
 };
 
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
@@ -188,7 +189,22 @@ static void mouse_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(50));
             mouse_report(0, 0, 0, 0);
         } else {
-            mouse_report(held, m.x, m.y, m.w);
+            /* 纯移动：把队列里紧跟的移动合并成一次更大的位移，减少报告数、不丢距离。
+             * 碰到按键/滚轮消息就用 peek 停手，保持顺序。单次报告上限 ±127，超出拆成多条。 */
+            int32_t tx = m.x, ty = m.y, tw = m.w;
+            mouse_msg_t n;
+            while (xQueuePeek(mouse_queue, &n, 0) == pdTRUE &&
+                   n.btn == 0 && n.hold == 0) {
+                xQueueReceive(mouse_queue, &n, 0);
+                tx += n.x; ty += n.y; tw += n.w;
+            }
+            while (tx || ty || tw) {
+                int8_t sx = (int8_t)(tx > 127 ? 127 : (tx < -127 ? -127 : tx));
+                int8_t sy = (int8_t)(ty > 127 ? 127 : (ty < -127 ? -127 : ty));
+                int8_t sw = (int8_t)(tw > 127 ? 127 : (tw < -127 ? -127 : tw));
+                mouse_report(held, sx, sy, sw);
+                tx -= sx; ty -= sy; tw -= sw;
+            }
         }
     }
 }
@@ -208,7 +224,7 @@ void usb_hid_init(void)
         return;
     }
     kbd_queue = xQueueCreate(8, sizeof(kbd_msg_t));
-    mouse_queue = xQueueCreate(8, sizeof(mouse_msg_t));
+    mouse_queue = xQueueCreate(32, sizeof(mouse_msg_t));
     xTaskCreatePinnedToCore(tusb_device_task, "tusb", 4096, NULL, 3, NULL, 1);
     xTaskCreatePinnedToCore(kbd_task, "kbd", 2048, NULL, 2, NULL, 0);
     xTaskCreatePinnedToCore(mouse_task, "mouse", 2048, NULL, 2, NULL, 0);
