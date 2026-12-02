@@ -187,6 +187,39 @@ static void pwr_rst_trigger(gpio_num_t pin, uint32_t ms)
         ESP_LOGW(TAG, "pwr_rst queue full, dropped pin %d", pin);
 }
 
+/* ── relay 地址：NVS 优先、编译期默认兜底（换地址不用重刷固件） ──
+ *
+ * relay_config 命令写入 NVS("wifi"/"relay_uri") 后重启，同一份固件既能连公网
+ * wss:// 也能连局域网 ws://。配网页也提供这个字段，作为写错地址后的兜底入口。
+ */
+#define RELAY_URI_MAX 128
+static char s_relay_uri[RELAY_URI_MAX];
+
+static void load_relay_uri(char *out, size_t size)
+{
+    if (size == 0) return;
+    out[0] = '\0';
+    nvs_handle_t nvs;
+    if (nvs_open("wifi", NVS_READONLY, &nvs) == ESP_OK) {
+        size_t len = size;
+        if (nvs_get_str(nvs, "relay_uri", out, &len) != ESP_OK) out[0] = '\0';
+        nvs_close(nvs);
+    }
+    if (!out[0]) snprintf(out, size, "%s", RELAY_URI);
+}
+
+static bool relay_uri_valid(const char *u)
+{
+    size_t n = strlen(u);
+    if (n < 10 || n >= RELAY_URI_MAX) return false;
+    if (strncmp(u, "ws://", 5) != 0 && strncmp(u, "wss://", 6) != 0) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)u[i];
+        if (c <= 0x20 || c == '"' || c == '\\' || c == '<' || c == '>') return false;
+    }
+    return true;
+}
+
 /* ── WS 消息处理 ── */
 #define MAX_WS_TEXT 1024
 static void on_text(const char *msg)
@@ -279,6 +312,31 @@ static void on_text(const char *msg)
         } else {
             ws_send_text("{\"type\":\"token_ack\",\"status\":\"empty\"}");
         }
+    } else if (strcmp(t, "relay_config") == 0) {
+        cJSON *u = cJSON_GetObjectItem(root, "url");
+        const char *url = (u && u->valuestring) ? u->valuestring : "";
+        if (!relay_uri_valid(url)) {
+            ws_send_text("{\"type\":\"relay_ack\",\"status\":\"invalid\"}");
+        } else {
+            esp_err_t err = ESP_FAIL;
+            nvs_handle_t nvs;
+            if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
+                err = nvs_set_str(nvs, "relay_uri", url);
+                if (err == ESP_OK) err = nvs_commit(nvs);
+                nvs_close(nvs);
+            }
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "relay_uri save failed: %s", esp_err_to_name(err));
+                ws_send_text("{\"type\":\"relay_ack\",\"status\":\"save_failed\"}");
+            } else {
+                ESP_LOGW(TAG, "relay uri updated: %s, restarting...", url);
+                ws_send_text("{\"type\":\"relay_ack\",\"status\":\"ok\"}");
+                vTaskDelay(pdMS_TO_TICKS(300));
+                tud_disconnect();
+                vTaskDelay(pdMS_TO_TICKS(300));
+                esp_restart();
+            }
+        }
     }
     cJSON_Delete(root);
 }
@@ -359,9 +417,10 @@ void app_main(void)
     xTaskCreate(wifi_rssi_task, "wifi_rssi", 3072, NULL, 3, NULL);
 
     if (!provisioning_is_active()) {
+        load_relay_uri(s_relay_uri, sizeof(s_relay_uri));
         ws_client_start(RELAY_URI, on_text, on_ws_disconnect, on_ws_connect);
         ws_client_set_reg_tick_cb(send_register);
-        ESP_LOGI(TAG, "WS client started: %s", RELAY_URI);
+        ESP_LOGI(TAG, "WS client started: %s", s_relay_uri);
     }
 
     while (1) {

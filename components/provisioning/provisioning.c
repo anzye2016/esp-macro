@@ -18,8 +18,9 @@ static bool s_active = false;
 static TaskHandle_t s_dns_task = NULL;
 
 /* 页面与转义后的 SSID。httpd 默认单任务串行处理请求，用 static 避免占栈。*/
-static char s_page[2600];
+static char s_page[4096];
 static char s_ssid_esc[200];
+static char s_relay_esc[800];
 
 static const char PAGE_TMPL[] =
 "<!DOCTYPE html>"
@@ -43,10 +44,13 @@ static const char PAGE_TMPL[] =
 "<input name='pass' type='password' autocomplete='off' placeholder='留空保持不变'>"
 "<label>Token（与服务器 RELAY_TOKEN 一致；留空 = 保持不变）</label>"
 "<input name='token' type='password' autocomplete='off' placeholder='留空保持不变'>"
+"<label>Relay 地址（留空 = 保持原值；没存过就用固件默认）</label>"
+"<input name='relay' value='%s' placeholder='wss://域名/macro/ 或 ws://192.168.1.100:8766/'>"
 "<button type='submit'>保存并连接</button>"
 "</form>"
 "<p class='hint'>首次配置必须填 Token。密码与 Token 不会回显（避免热点上的人读走），"
-"只改其中一项时，其余留空即可保留原值。</p>"
+"只改其中一项时，其余留空即可保留原值。Relay 地址写错会导致设备连不上中继，"
+"此时仍可回到本页面改回来。</p>"
 "</body></html>";
 
 static void url_decode(char *s)
@@ -110,12 +114,14 @@ static void html_attr_escape(const char *src, char *dst, size_t size)
 
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
-    /* 只回显 SSID；密码和 Token 不回显（开放热点上谁都能看页面源码） */
-    char ssid[33] = {0};
+    /* 只回显 SSID 与 relay 地址；密码和 Token 不回显（开放热点上谁都能看页面源码） */
+    char ssid[33] = {0}, relay[128] = {0};
     nvs_read_str("wifi", "ssid", ssid, sizeof(ssid), "");
+    nvs_read_str("wifi", "relay_uri", relay, sizeof(relay), "");
     html_attr_escape(ssid, s_ssid_esc, sizeof(s_ssid_esc));
+    html_attr_escape(relay, s_relay_esc, sizeof(s_relay_esc));
 
-    snprintf(s_page, sizeof(s_page), PAGE_TMPL, s_ssid_esc);
+    snprintf(s_page, sizeof(s_page), PAGE_TMPL, s_ssid_esc, s_relay_esc);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_send(req, s_page, strlen(s_page));
     return ESP_OK;
@@ -187,6 +193,20 @@ static const char *pass_problem(const char *p)
     return "WiFi 密码应为 8~63 个字符（或 64 位十六进制 PSK）";
 }
 
+static const char *relay_problem(const char *u)
+{
+    size_t n = strlen(u);
+    if (n < 10 || n > 127) return "Relay 地址长度不对（10~127 个字符）";
+    if (strncmp(u, "ws://", 5) != 0 && strncmp(u, "wss://", 6) != 0)
+        return "Relay 地址必须以 ws:// 或 wss:// 开头";
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)u[i];
+        if (c <= 0x20 || c == '\'' || c == '"' || c == '\\' || c == '<' || c == '>')
+            return "Relay 地址含非法字符（不能有空格/引号/尖括号）";
+    }
+    return NULL;
+}
+
 static esp_err_t config_post_handler(httpd_req_t *req)
 {
     static char body[1024];
@@ -200,13 +220,14 @@ static esp_err_t config_post_handler(httpd_req_t *req)
     body[total] = '\0';
     if (total <= 0) return send_msg(req, "400 Bad Request", "请求体为空");
 
-    char ssid[112] = {0}, pass[112] = {0}, token[112] = {0};
+    char ssid[128] = {0}, pass[128] = {0}, token[128] = {0}, relay[128] = {0};
     form_get(body, "ssid", ssid, sizeof(ssid));
     form_get(body, "pass", pass, sizeof(pass));
     form_get(body, "token", token, sizeof(token));
+    form_get(body, "relay", relay, sizeof(relay));
 
-    /* 留空 = 保持 NVS 里的旧值（页面已不再回显这两项） */
-    char cur[112];
+    /* 留空 = 保持 NVS 里的旧值（页面已不再回显密码/Token） */
+    char cur[128];
     if (!ssid[0]) {
         nvs_read_str("wifi", "ssid", cur, sizeof(cur), "");
         if (!cur[0]) return send_msg(req, "400 Bad Request", "WiFi 名称不能为空");
@@ -227,12 +248,17 @@ static esp_err_t config_post_handler(httpd_req_t *req)
     if (bad) return send_msg(req, "400 Bad Request", bad);
     bad = token_problem(token);
     if (bad) return send_msg(req, "400 Bad Request", bad);
+    if (relay[0]) {                        /* 留空 = 不动 NVS 里的 relay_uri */
+        bad = relay_problem(relay);
+        if (bad) return send_msg(req, "400 Bad Request", bad);
+    }
 
     nvs_handle_t nvs;
     if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
         nvs_set_str(nvs, "ssid", ssid);
         nvs_set_str(nvs, "pass", pass);
         nvs_set_str(nvs, "token", token);
+        if (relay[0]) nvs_set_str(nvs, "relay_uri", relay);
         nvs_commit(nvs);
         nvs_close(nvs);
     }

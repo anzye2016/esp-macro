@@ -236,7 +236,7 @@ class ClientConn:
                     await self._handle_rclick(data)
                 elif t == "hid_key" or t == "hid_uac" or t == "hid_mouse" \
                         or t == "pwr" or t == "rst" or t == "shutdown" or t == "ota" \
-                        or t == "wifi_config" or t == "token_config":
+                        or t == "wifi_config" or t == "token_config" or t == "relay_config":
                     target = data.get("device", "")
                     for dev, c in list(self.hub.esp32s.items()):
                         if not target or dev == target:

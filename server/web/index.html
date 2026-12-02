@@ -183,6 +183,24 @@
         <p id="tokenCfgStatus" class="status"></p>
       </div>
     </details>
+
+    <details class="acc">
+      <summary>中继地址</summary>
+      <div class="acc-body">
+        <p class="status" style="margin:0 0 .6rem">
+          设备保存后立即重启，改用新地址连接：<code>wss://域名/路径/</code>（公网）或
+          <code>ws://IP:端口/</code>（局域网）。同一份固件两种都支持，不用重刷。
+          地址写错会让设备连不上中继，此时只能物理重刷或进配网热点（192.168.4.1）改回来。
+        </p>
+        <div class="row">
+          <input id="relayCfg" class="inline-field" type="text" spellcheck="false"
+                 placeholder="wss://example.com/macro/ 或 ws://192.168.1.100:8766/"
+                 aria-label="新 Relay 地址">
+          <button id="relayCfgBtn" class="btn" type="button">下发并重启</button>
+        </div>
+        <p id="relayCfgStatus" class="status"></p>
+      </div>
+    </details>
   </section>
 
 </main>
@@ -264,6 +282,11 @@
         setStatus('pwrStatus', '设备已确认重启指令', 'ok');
       } else if (d.type === 'shutdown_ack') {
         setStatus('pwrStatus', '设备已确认强制关机指令', 'ok');
+      } else if (d.type === 'relay_ack') {
+        if (d.status === 'ok') setStatus('relayCfgStatus', '已保存，设备重启中…', 'ok');
+        else if (d.status === 'invalid') setStatus('relayCfgStatus', '地址格式不对（需 ws:// 或 wss://）', 'err');
+        else if (d.status === 'save_failed') setStatus('relayCfgStatus', '写入 NVS 失败', 'err');
+        else setStatus('relayCfgStatus', 'relay: ' + (d.status || '?'), 'err');
       } else if (d.type === 'ota' && d.status) {
         var s = d.status;
         if (s === 'started') setStatus('otaStatus', '已开始，设备下载中…', '');
@@ -659,6 +682,22 @@
     if (!confirm('确认修改设备 Token？\n修改后需同步更新服务器 .env 的 RELAY_TOKEN 并重启中继，否则设备将无法连接。')) return;
     setStatus('tokenCfgStatus', '已发送，设备写入后重连（若服务器未同步新 Token 会断开）', '');
     send({ type: 'token_config', token: nt });
+  };
+
+  // ── 中继地址：写 NVS 后设备重启，用它重连（公网 wss:// / 局域网 ws:// 都行）──
+  $('relayCfgBtn').onclick = function () {
+    var url = $('relayCfg').value.trim();
+    if (!target()) {   // 绝不能广播：写错地址会让所有设备一起失联
+      setStatus('relayCfgStatus', '请先在「目标设备」里选中具体设备（不能选「全部设备」）', 'err');
+      return;
+    }
+    if (!/^wss?:\/\/\S+$/.test(url)) {
+      setStatus('relayCfgStatus', '请输入 ws:// 或 wss:// 开头的地址', 'err');
+      return;
+    }
+    if (!confirm('确认把设备中继地址改为：\n' + url + '\n\n设备会立即重启；地址写错将无法远程恢复。')) return;
+    setStatus('relayCfgStatus', '已下发，等待设备回执…', '');
+    send({ type: 'relay_config', url: url });
   };
 
   // ── 心跳:保持连接不被 nginx 的 proxy_read_timeout(默认 60s)掐断 ──
