@@ -51,6 +51,13 @@ static volatile bool s_auth_fail = false;
  * 否则会变成「连上→重启→再被拒→再配网」的死循环，用户也没时间改 token。 */
 static bool s_prov_no_sta = false;
 
+#define RELAY_URI_MAX 128
+static char s_relay_uri[RELAY_URI_MAX];
+/* 地址兜底用：本次启动从没连上过中继的持续时间，超过 RELAY_FALLBACK_MS 就回退默认地址 */
+#define RELAY_FALLBACK_MS 300000        /* 5 分钟 */
+static volatile uint32_t s_ws_started_ms = 0;
+static volatile bool s_ws_ever_connected = false;
+
 /* ── WiFi 重连退避（时间戳驱动，避免 esp_timer stop/start 竞态） ── */
 #define WIFI_RETRY_BASE_MS   1000
 #define WIFI_RETRY_MAX_MS    30000
@@ -115,6 +122,26 @@ static void wifi_rssi_task(void *arg)
             s_need_reconnect = false;
             ESP_LOGW(TAG, "WiFi retry connect (backoff %dms)", s_wifi_retry_ms);
             esp_wifi_connect();
+        }
+        /* 地址兜底：本次启动从没连上过中继、且当前地址不是编译期默认 → 判定地址写错
+         * （或新中继一直不可达），回退到默认地址并重启，避免"写错地址只能物理重刷"。
+         * 只要成功连上过一次就不回退：那属于中继临时故障，不是地址问题。 */
+        if (s_ws_started_ms && !s_ws_ever_connected && !provisioning_is_active() &&
+            strcmp(s_relay_uri, RELAY_URI) != 0) {
+            uint32_t up = now_ms - s_ws_started_ms;
+            if (up > RELAY_FALLBACK_MS) {
+                ESP_LOGW(TAG, "relay %s unreachable for %lus, falling back to %s",
+                         s_relay_uri, (unsigned long)(up / 1000), RELAY_URI);
+                nvs_handle_t nvs;
+                if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
+                    nvs_set_str(nvs, "relay_uri", RELAY_URI);
+                    nvs_commit(nvs);
+                    nvs_close(nvs);
+                }
+                ws_send_text("{\"type\":\"relay_ack\",\"status\":\"fallback\"}");
+                vTaskDelay(pdMS_TO_TICKS(300));
+                esp_restart();
+            }
         }
         /* 看门狗: 连接存活但长时间无任何接收(含心跳pong) → 强关触发重连 */
         uint32_t last_rx = ws_client_get_last_rx_ms();
@@ -192,8 +219,6 @@ static void pwr_rst_trigger(gpio_num_t pin, uint32_t ms)
  * relay_config 命令写入 NVS("wifi"/"relay_uri") 后重启，同一份固件既能连公网
  * wss:// 也能连局域网 ws://。配网页也提供这个字段，作为写错地址后的兜底入口。
  */
-#define RELAY_URI_MAX 128
-static char s_relay_uri[RELAY_URI_MAX];
 
 static void load_relay_uri(char *out, size_t size)
 {
@@ -362,6 +387,7 @@ static void send_register(void)
 
 static void on_ws_connect(void)
 {
+    s_ws_ever_connected = true;
     send_register();
 }
 
@@ -418,7 +444,8 @@ void app_main(void)
 
     if (!provisioning_is_active()) {
         load_relay_uri(s_relay_uri, sizeof(s_relay_uri));
-        ws_client_start(RELAY_URI, on_text, on_ws_disconnect, on_ws_connect);
+        s_ws_started_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        ws_client_start(s_relay_uri, on_text, on_ws_disconnect, on_ws_connect);
         ws_client_set_reg_tick_cb(send_register);
         ESP_LOGI(TAG, "WS client started: %s", s_relay_uri);
     }

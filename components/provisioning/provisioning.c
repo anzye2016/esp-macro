@@ -220,7 +220,7 @@ static esp_err_t config_post_handler(httpd_req_t *req)
     body[total] = '\0';
     if (total <= 0) return send_msg(req, "400 Bad Request", "请求体为空");
 
-    char ssid[128] = {0}, pass[128] = {0}, token[128] = {0}, relay[128] = {0};
+    char ssid[128] = {0}, pass[128] = {0}, token[128] = {0}, relay[160] = {0};   /* relay 上限 127，留余量避免截断后仍通过校验 */
     form_get(body, "ssid", ssid, sizeof(ssid));
     form_get(body, "pass", pass, sizeof(pass));
     form_get(body, "token", token, sizeof(token));

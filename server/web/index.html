@@ -283,9 +283,11 @@
       } else if (d.type === 'shutdown_ack') {
         setStatus('pwrStatus', '设备已确认强制关机指令', 'ok');
       } else if (d.type === 'relay_ack') {
+        clearTimeout(relayAckTimer);
         if (d.status === 'ok') setStatus('relayCfgStatus', '已保存，设备重启中…', 'ok');
         else if (d.status === 'invalid') setStatus('relayCfgStatus', '地址格式不对（需 ws:// 或 wss://）', 'err');
         else if (d.status === 'save_failed') setStatus('relayCfgStatus', '写入 NVS 失败', 'err');
+        else if (d.status === 'fallback') setStatus('relayCfgStatus', '新地址连不上，设备已回退到默认地址并重启', 'err');
         else setStatus('relayCfgStatus', 'relay: ' + (d.status || '?'), 'err');
       } else if (d.type === 'ota' && d.status) {
         var s = d.status;
@@ -312,7 +314,9 @@
     location.replace('logout');   // 服务端清除会话 Cookie 后跳回登录页
   };
 
+  var lastDevices = [];
   function refreshDevices(devs) {
+    lastDevices = devs.slice();
     var sel = $('device'), cur = sel.value;
     sel.innerHTML = '<option value="">全部设备</option>';
     devs.forEach(function (d) {
@@ -324,15 +328,33 @@
     var saved = localStorage.getItem('macro_device') || '';
     if (saved && devs.indexOf(saved) >= 0) sel.value = saved;
     else if (devs.indexOf(cur) >= 0) sel.value = cur;
-    if (!devs.length) setStatus('devStatus', '暂无在线设备', '');
+    renderDevHint();
   }
 
   $('device').onchange = function () {
     localStorage.setItem('macro_device', this.value);
-    setStatus('devStatus', '', '');
+    renderDevHint();
   };
 
+  // 选中「全部设备」时给出醒目提示：键鼠/电源会广播
+  function renderDevHint() {
+    var n = lastDevices.length;
+    var text = n ? ('在线 ' + n + ' 台：' + lastDevices.join('、')) : '暂无在线设备';
+    if (!target() && n) {
+      setStatus('devStatus', text + '　⚠️ 已选「全部设备」：键鼠/电源等操作会广播给所有设备', 'err');
+    } else {
+      setStatus('devStatus', text, '');
+    }
+  }
+
   function target() { return $('device').value; }
+
+  // 危险操作（改 WiFi/Token、OTA、电源）必须先选中具体设备，绝不允许广播
+  function needDevice(label) {
+    if (target()) return true;
+    notice('请先在「目标设备」里选中具体设备：' + label + ' 不能广播');
+    return false;
+  }
 
   function send(obj) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -642,17 +664,20 @@
 
   // ── 电源 ──
   $('pwrBtn').onclick = function () {
-    if (!confirm('确认开机？')) return;
+    if (!needDevice('开机')) return;
+    if (!confirm('确认开机「' + target() + '」？')) return;
     setStatus('pwrStatus', '已发送开机指令', '');
     send({ type: 'pwr' });
   };
   $('rstBtn').onclick = function () {
-    if (!confirm('确认重启？')) return;
+    if (!needDevice('重启')) return;
+    if (!confirm('确认重启「' + target() + '」？')) return;
     setStatus('pwrStatus', '已发送重启指令', '');
     send({ type: 'rst' });
   };
   $('offBtn').onclick = function () {
-    if (!confirm('确认强制关机？将长按电源键约 5 秒强制断电（仅用于系统卡死）')) return;
+    if (!needDevice('强制关机')) return;
+    if (!confirm('确认强制关机「' + target() + '」？将长按电源键约 5 秒强制断电（仅用于系统卡死）')) return;
     setStatus('pwrStatus', '已发送强制关机（长按电源键 5 秒）', '');
     send({ type: 'shutdown' });
   };
@@ -661,7 +686,8 @@
   $('otaBtn').onclick = function () {
     var url = $('otaUrl').value.trim();
     if (!url) { setStatus('otaStatus', '请输入固件地址', 'err'); return; }
-    if (!confirm('确认升级固件？设备将重启')) return;
+    if (!needDevice('OTA 升级')) return;
+    if (!confirm('确认升级「' + target() + '」的固件？设备将重启')) return;
     setStatus('otaStatus', '已开始…', '');
     send({ type: 'ota', url: url });
   };
@@ -670,7 +696,8 @@
   $('wifiBtn').onclick = function () {
     var ssid = $('wifiSsid').value.trim();
     if (!ssid) { setStatus('wifiStatus', 'SSID 必填', 'err'); return; }
-    if (!confirm('确认修改 WiFi 为「' + ssid + '」？设备将保存并重启')) return;
+    if (!needDevice('修改 WiFi')) return;
+    if (!confirm('确认修改「' + target() + '」的 WiFi 为「' + ssid + '」？设备将保存并重启')) return;
     setStatus('wifiStatus', '已发送，设备保存后重启（换网后回执不可达）', '');
     send({ type: 'wifi_config', ssid: ssid, pass: $('wifiPass').value });
   };
@@ -679,12 +706,14 @@
   $('tokenCfgBtn').onclick = function () {
     var nt = $('tokenCfg').value.trim();
     if (!nt) { setStatus('tokenCfgStatus', '请输入新 Token', 'err'); return; }
-    if (!confirm('确认修改设备 Token？\n修改后需同步更新服务器 .env 的 RELAY_TOKEN 并重启中继，否则设备将无法连接。')) return;
+    if (!needDevice('修改 Token')) return;
+    if (!confirm('确认修改「' + target() + '」的 Token？\n修改后需同步更新服务器 .env 的 RELAY_TOKEN 并重启中继，否则设备将无法连接。')) return;
     setStatus('tokenCfgStatus', '已发送，设备写入后重连（若服务器未同步新 Token 会断开）', '');
     send({ type: 'token_config', token: nt });
   };
 
   // ── 中继地址：写 NVS 后设备重启，用它重连（公网 wss:// / 局域网 ws:// 都行）──
+  var relayAckTimer = null;
   $('relayCfgBtn').onclick = function () {
     var url = $('relayCfg').value.trim();
     if (!target()) {   // 绝不能广播：写错地址会让所有设备一起失联
@@ -697,6 +726,10 @@
     }
     if (!confirm('确认把设备中继地址改为：\n' + url + '\n\n设备会立即重启；地址写错将无法远程恢复。')) return;
     setStatus('relayCfgStatus', '已下发，等待设备回执…', '');
+    clearTimeout(relayAckTimer);
+    relayAckTimer = setTimeout(function () {
+      setStatus('relayCfgStatus', '8 秒没有回执：设备可能离线，或已在重启（重启后回执必断）', 'err');
+    }, 8000);
     send({ type: 'relay_config', url: url });
   };
 
