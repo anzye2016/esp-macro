@@ -116,7 +116,11 @@ def run():
     if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         log("already running, exit")
         return
-    log("helper start")
+    try:
+        admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        admin = False
+    log(f"helper start admin={admin}")
     while True:
         info = find_text_interface()
         if not info:
