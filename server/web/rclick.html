@@ -311,6 +311,7 @@ input[type="password"] { font-family: var(--mono); letter-spacing: .04em; }
 
 </main>
 
+<script src="common.js"></script>
 <script>
 (function () {
   'use strict';
@@ -341,7 +342,6 @@ input[type="password"] { font-family: var(--mono); letter-spacing: .04em; }
     if (isNaN(n)) n = dflt;
     return Math.min(hi, Math.max(lo, n));
   }
-  function $(id) { return document.getElementById(id); }
 
   var token = param('token') || localStorage.getItem(TOKEN_KEY) || '';
   var wantDevice = param('device') || '';
@@ -357,25 +357,11 @@ input[type="password"] { font-family: var(--mono); letter-spacing: .04em; }
   var serverSent = 0, serverElapsed = 0;
   var btnBit = 2;                         // HID 位：左=1 右=2
 
-  // ── UI ──
-  function setChip(text, state) {
-    $('connText').textContent = text;
-    $('connChip').setAttribute('data-state', state || 'idle');
-  }
-  function notice(msg) {
-    var el = $('notice');
-    if (!msg) { el.hidden = true; el.textContent = ''; return; }
-    el.textContent = msg;
-    el.hidden = false;
-    clearTimeout(notice._t);
-    notice._t = setTimeout(function () { el.hidden = true; }, 8000);
-  }
-  function setStatus(id, text, kind) {
-    var el = $(id);
-    el.textContent = text;
-    el.classList.toggle('ok', kind === 'ok');
-    el.classList.toggle('err', kind === 'err');
-  }
+  // ── UI ──（公共实现见 common.js；rclick 的通知条 8s）
+  var $ = MacroUI.$;
+  var setChip = MacroUI.setConn;
+  var setStatus = MacroUI.setStatus;
+  function notice(msg) { MacroUI.notice(msg, 8000); }
   function fmtTime(ms) {
     var s = Math.floor(ms / 1000);
     var m = Math.floor(s / 60), ss = s % 60, h = Math.floor(m / 60);
