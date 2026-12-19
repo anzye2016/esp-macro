@@ -275,7 +275,9 @@
       } else if (d.type === 'device_list') {
         refreshDevices(d.devices);
       } else if (d.type === 'pong') {
-        /* 心跳回执 */
+        lastPong = Date.now();
+      } else if (d.type === 'text_ack') {
+        onTextAck();
       } else if (d.type === 'pwr_ack') {
         setStatus('pwrStatus', '设备已确认开机指令', 'ok');
       } else if (d.type === 'rst_ack') {
@@ -529,20 +531,32 @@
     if (cur) parts.push(cur);
     return parts;
   }
+  // 发送互斥：上一串没走完不允许再发（旧代码重入 → 两串键交错）
+  var typeBusy = false;
+  var textAckCb = null;
+  function onTextAck() { if (textAckCb) { var cb = textAckCb; textAckCb = null; cb(); } }
+  function waitTextAck(cb) {
+    var done = false;
+    var timer = setTimeout(function () { if (!done) { done = true; textAckCb = null; cb(); } }, 2000);
+    textAckCb = function () { if (done) return; done = true; clearTimeout(timer); cb(); };
+  }
   $('typeBtn').onclick = function () {
+    if (typeBusy) { setStatus('typeStatus', '上一串还在发送中…', 'err'); return; }
     var text = $('typeInput').value;
     if (!text) { setStatus('typeStatus', '请输入内容', 'err'); return; }
     if (/[^\x00-\x7F]/.test(text)) {
       var parts = splitTextByBytes(text, TYPE_TEXT_CHUNK);
+      typeBusy = true;
       setStatus('typeStatus', '发送中…（SendInput，' + parts.length + ' 段）', '');
       var pi = 0;
       (function nextPart() {
         if (pi >= parts.length) {
+          typeBusy = false;
           setStatus('typeStatus', '已发送 ' + text.length + ' 字符（SendInput）', 'ok');
           return;
         }
         send({ type: 'text', text: parts[pi++] });
-        setTimeout(nextPart, 500);
+        waitTextAck(nextPart);   // 等设备 text_ack 再发下一段（最多 2s 兜底）
       })();
       return;
     }
@@ -554,9 +568,11 @@
     }
     if (invalid.length) setStatus('typeStatus', '跳过不支持字符：' + invalid.join(' '), '');
     if (!seq.length) return;
+    typeBusy = true;
     var done = 0;
     (function next() {
       if (done >= seq.length) {
+        typeBusy = false;
         setStatus('typeStatus', '已发送 ' + seq.length + ' 键' +
           (invalid.length ? '，跳过 ' + invalid.length : ''), 'ok');
         return;
@@ -755,8 +771,8 @@
       setStatus('relayCfgStatus', '请先在「目标设备」里选中具体设备（不能选「全部设备」）', 'err');
       return;
     }
-    if (!/^wss?:\/\/\S+$/.test(url)) {
-      setStatus('relayCfgStatus', '请输入 ws:// 或 wss:// 开头的地址', 'err');
+    if (!/^wss?:\/\/\S+$/.test(url) || /["'\\<>]/.test(url) || url.length > 127) {
+      setStatus('relayCfgStatus', '地址格式不对（ws:// 或 wss:// 开头，≤127 字符，不含引号/反斜杠/尖括号）', 'err');
       return;
     }
     if (!confirm('确认把设备中继地址改为：\n' + url + '\n\n设备会立即重启；地址写错将无法远程恢复。')) return;
@@ -768,12 +784,17 @@
     send({ type: 'relay_config', url: url });
   };
 
-  // ── 心跳:保持连接不被 nginx 的 proxy_read_timeout(默认 60s)掐断 ──
-  // 没有心跳时,页面挂着不动会被 nginx 掐断 -> onclose 3 秒后重连 -> 大约每分钟重连一次。
-  // relay 侧支持 {"type":"ping"} -> {"type":"pong"}。
+  // ── 心跳:保持连接 + 检测"半死"连接（发 ping 后 6s 没 pong → 主动断开重连）──
+  var lastPong = Date.now();
   setInterval(function () {
     if (ws && ws.readyState === 1) {
+      var sentAt = Date.now();
       try { ws.send(JSON.stringify({ type: 'ping' })); } catch (e) {}
+      setTimeout(function () {
+        if (ws && ws.readyState === 1 && lastPong < sentAt) {
+          try { ws.close(); } catch (e) {}   // → onclose → 3s 后重连
+        }
+      }, 6000);
     }
   }, 25000);
 

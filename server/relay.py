@@ -110,9 +110,10 @@ class ClientConn:
         self.devices = set()      # 这个浏览器下发过命令的设备(断开时用来清理 hold)
 
     async def send_json(self, data: dict):
+        """按调用顺序发送（不再 create_task）：同一连接的先后次序由 await 保证。"""
         try:
-            await self.ws.send(json.dumps(data, ensure_ascii=False))
-        except websockets.exceptions.ConnectionClosed:
+            await asyncio.wait_for(self.ws.send(json.dumps(data, ensure_ascii=False)), timeout=10)
+        except (websockets.exceptions.ConnectionClosed, asyncio.TimeoutError):
             pass
 
     async def kick_close(self):
@@ -228,9 +229,9 @@ class ClientConn:
                         del self.hub.esp32s[target]
                         asyncio.create_task(c.kick_close())
                 elif self.is_esp32:
-                    # ESP32 回传状态 → 广播给所有网页
+                    # ESP32 回传状态 → 广播给所有网页（按序 await，避免逐条 create_task 乱序/堆积）
                     for u, c in list(self.hub.browsers.items()):
-                        asyncio.create_task(c.send_json(data))
+                        await c.send_json(data)
                 elif t == "rclick_start" or t == "rclick_stop":
                     # 服务器端连点（浏览器后台计时会被降频，所以计时放在这里）
                     await self._handle_rclick(data)
@@ -241,7 +242,7 @@ class ClientConn:
                     for dev, c in list(self.hub.esp32s.items()):
                         if not target or dev == target:
                             self.devices.add(dev)     # 记下来,断开时清理 hold
-                            asyncio.create_task(c.send_json(data))
+                            await c.send_json(data)   # 按序 await（原来是 create_task）
         except websockets.exceptions.ConnectionClosed:
             pass
         finally:

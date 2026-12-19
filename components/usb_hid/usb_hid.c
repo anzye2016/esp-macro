@@ -9,9 +9,9 @@
 #include "freertos/queue.h"
 
 static const char *TAG = "HID";
-static QueueHandle_t kbd_queue = NULL;
+static QueueHandle_t input_queue = NULL;    /* 键 / 文本 / UAC 共用一条有序队列 */
 static QueueHandle_t mouse_queue = NULL;
-static QueueHandle_t txt_queue = NULL;
+static void (*s_text_done)(void) = NULL;    /* 一段文本的报告发完后回调（main 里发 text_ack） */
 
 /* 键盘:只有"一次性按键"(按下 -> 50ms -> 释放,固件内部自己走完)。
  *
@@ -33,8 +33,13 @@ static QueueHandle_t txt_queue = NULL;
  *   3) 客户端:pagehide / visibilitychange / 切页时释放。
  *   只做一层等于给自己埋雷。
  */
-typedef struct { uint8_t mod; uint8_t key; uint8_t seq; } kbd_msg_t;
 typedef struct { uint8_t btn; int8_t x; int8_t y; int8_t w; uint8_t hold; } mouse_msg_t;
+
+/* 键盘 / 文本 / UAC 统一走 input_queue，由单个任务按序消费：
+ * 同一串里「键」与「文本」的先后由固件保证，不会再被两个独立任务交错。
+ * kind: 0=键(mod,key)  1=UAC(左+回车)  2=文本(text 堆内存) */
+enum { IN_KEY = 0, IN_UAC = 1, IN_TEXT = 2 };
+typedef struct { uint8_t kind; uint8_t mod; uint8_t key; char *text; } input_msg_t;
 
 #define TUSB_DESC_TOTAL_LEN  (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN * 3)
 
@@ -166,15 +171,45 @@ static uint8_t name_to_keycode(const char *name)
     return 0;
 }
 
-static void kbd_task(void *arg)
+/* 键 / UAC / 文本 的唯一消费者：严格按入队顺序执行 */
+static void input_task(void *arg)
 {
-    kbd_msg_t m;
+    input_msg_t m;
     uint8_t zero[6] = {0};
     while (1) {
-        if (xQueueReceive(kbd_queue, &m, portMAX_DELAY) != pdTRUE) continue;
+        if (xQueueReceive(input_queue, &m, portMAX_DELAY) != pdTRUE) continue;
+        if (m.kind == IN_TEXT) {
+            /* 文本：按 60 字节一片切成 64 字节 vendor HID 报告（flags/seq/len/payload）。
+             * helper 侧按 start…end 拼接后 UTF-8 解码，再用 SendInput(UNICODE) 精确输出。 */
+            char *s = m.text;
+            if (s && *s && tud_mounted()) {
+                wake_host();
+                size_t n = strlen(s), off = 0;
+                uint8_t seq = 0;
+                while (off < n) {
+                    size_t c = n - off;
+                    if (c > 60) c = 60;
+                    uint8_t buf[64];
+                    memset(buf, 0, sizeof(buf));
+                    buf[0] = (uint8_t)((off == 0 ? 0x01 : 0) | (off + c >= n ? 0x02 : 0));
+                    buf[1] = seq++;
+                    buf[2] = (uint8_t)c;
+                    memcpy(buf + 3, s + off, c);
+                    int tries = 0;
+                    while (!tud_hid_n_report(2, 0, buf, sizeof(buf)) && tries++ < 100) {
+                        vTaskDelay(pdMS_TO_TICKS(1));
+                    }
+                    if (tries > 100) ESP_LOGW(TAG, "txt report drop (busy)");
+                    off += c;
+                }
+            }
+            free(s);
+            if (s_text_done) s_text_done();
+            continue;
+        }
         if (!tud_mounted()) { ESP_LOGW(TAG, "USB not mounted"); continue; }
         wake_host();
-        if (m.seq == 1) {
+        if (m.kind == IN_UAC) {
             uint8_t k1[6] = {HID_KEY_ARROW_LEFT};
             kbd_report(0, k1);
             vTaskDelay(pdMS_TO_TICKS(50));
@@ -232,37 +267,6 @@ static void mouse_task(void *arg)
     }
 }
 
-/* 文本发送：把字符串按 60 字节一片切成 64 字节 vendor HID 报告（flags/seq/len/payload）。
- * helper 侧按 start…end 拼接后 UTF-8 解码，再用 SendInput(UNICODE) 精确输出。 */
-static void txt_task(void *arg)
-{
-    char *s;
-    while (1) {
-        if (xQueueReceive(txt_queue, &s, portMAX_DELAY) != pdTRUE) continue;
-        if (!s) continue;
-        size_t n = strlen(s), off = 0;
-        uint8_t seq = 0;
-        if (n > 0 && tud_mounted()) wake_host();
-        while (off < n) {
-            size_t c = n - off;
-            if (c > 60) c = 60;
-            uint8_t buf[64];
-            memset(buf, 0, sizeof(buf));
-            buf[0] = (uint8_t)((off == 0 ? 0x01 : 0) | (off + c >= n ? 0x02 : 0));
-            buf[1] = seq++;
-            buf[2] = (uint8_t)c;
-            memcpy(buf + 3, s + off, c);
-            int tries = 0;
-            while (!tud_hid_n_report(2, 0, buf, sizeof(buf)) && tries++ < 100) {
-                vTaskDelay(pdMS_TO_TICKS(1));
-            }
-            if (tries > 100) ESP_LOGW(TAG, "txt report drop (busy)");
-            off += c;
-        }
-        free(s);
-    }
-}
-
 void usb_hid_init(void)
 {
     const tinyusb_config_t tusb_cfg = {
@@ -277,28 +281,26 @@ void usb_hid_init(void)
         ESP_LOGE(TAG, "tinyusb_driver_install failed: %s", esp_err_to_name(ret));
         return;
     }
-    kbd_queue = xQueueCreate(8, sizeof(kbd_msg_t));
+    input_queue = xQueueCreate(16, sizeof(input_msg_t));
     mouse_queue = xQueueCreate(32, sizeof(mouse_msg_t));
-    txt_queue = xQueueCreate(4, sizeof(char *));
     xTaskCreatePinnedToCore(tusb_device_task, "tusb", 4096, NULL, 3, NULL, 1);
-    xTaskCreatePinnedToCore(kbd_task, "kbd", 2048, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(input_task, "input", 3072, NULL, 2, NULL, 0);
     xTaskCreatePinnedToCore(mouse_task, "mouse", 2048, NULL, 2, NULL, 0);
-    xTaskCreatePinnedToCore(txt_task, "txt", 3072, NULL, 2, NULL, 0);
     ESP_LOGI(TAG, "HID keyboard + mouse + text ready");
 }
 
 void usb_hid_send_key(uint8_t key)
 {
-    if (!kbd_queue) return;
-    kbd_msg_t m = { .mod = 0, .key = key };
-    xQueueSend(kbd_queue, &m, 0);
+    if (!input_queue) return;
+    input_msg_t m = { .kind = IN_KEY, .mod = 0, .key = key };
+    xQueueSend(input_queue, &m, 0);
 }
 
 void usb_hid_uac_auth(void)
 {
-    if (!kbd_queue) return;
-    kbd_msg_t m = { .mod = 0, .key = 0, .seq = 1 };
-    xQueueSend(kbd_queue, &m, 0);
+    if (!input_queue) return;
+    input_msg_t m = { .kind = IN_UAC };
+    xQueueSend(input_queue, &m, 0);
 }
 
 bool usb_hid_press_name(const char *name)
@@ -319,10 +321,9 @@ bool usb_hid_press_name(const char *name)
         p = next + 1;
     }
     if (!*key_name) {
-        if (mod && kbd_queue) {
-            kbd_msg_t m = { .mod = mod, .key = 0 };
-            xQueueSend(kbd_queue, &m, 0);
-            return true;
+        if (mod && input_queue) {
+            input_msg_t m = { .kind = IN_KEY, .mod = mod, .key = 0 };
+            return xQueueSend(input_queue, &m, 0) == pdTRUE;
         }
         return false;
     }
@@ -332,10 +333,9 @@ bool usb_hid_press_name(const char *name)
     memcpy(key_buf, key_name, knlen + 1);
     uint8_t key = name_to_keycode(key_buf);
     if (key == 0) return false;
-    if (!kbd_queue) return false;
-    kbd_msg_t m = { .mod = mod, .key = key };
-    xQueueSend(kbd_queue, &m, 0);
-    return true;
+    if (!input_queue) return false;
+    input_msg_t m = { .kind = IN_KEY, .mod = mod, .key = key };
+    return xQueueSend(input_queue, &m, 0) == pdTRUE;
 }
 
 void usb_hid_mouse_report(uint8_t btn, int8_t x, int8_t y, int8_t w, uint8_t hold)
@@ -345,14 +345,20 @@ void usb_hid_mouse_report(uint8_t btn, int8_t x, int8_t y, int8_t w, uint8_t hol
     xQueueSend(mouse_queue, &m, 0);
 }
 
-/* 文本（UTF-8）：复制一份入队，由 txt_task 切片发给本机 helper */
+/* 文本（UTF-8）：复制一份进同一个有序 input 队列 */
 void usb_hid_send_text(const char *utf8)
 {
-    if (!utf8 || !*utf8 || !txt_queue) return;
+    if (!utf8 || !*utf8 || !input_queue) return;
     char *copy = strdup(utf8);
     if (!copy) return;
-    if (xQueueSend(txt_queue, &copy, 0) != pdTRUE) {
+    input_msg_t m = { .kind = IN_TEXT, .text = copy };
+    if (xQueueSend(input_queue, &m, 0) != pdTRUE) {
         free(copy);
-        ESP_LOGW(TAG, "txt queue full, dropped");
+        ESP_LOGW(TAG, "input queue full, text dropped");
     }
+}
+
+void usb_hid_set_text_done_cb(void (*cb)(void))
+{
+    s_text_done = cb;
 }

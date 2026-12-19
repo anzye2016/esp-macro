@@ -173,9 +173,9 @@ static void wifi_init(void)
     nvs_handle_t nvs;
     if (nvs_open("wifi", NVS_READONLY, &nvs) == ESP_OK) {
         size_t len = sizeof(ssid);
-        nvs_get_str(nvs, "ssid", ssid, &len);
+        if (nvs_get_str(nvs, "ssid", ssid, &len) != ESP_OK) ssid[0] = '\0';
         len = sizeof(pass);
-        nvs_get_str(nvs, "pass", pass, &len);
+        if (nvs_get_str(nvs, "pass", pass, &len) != ESP_OK) pass[0] = '\0';
         nvs_close(nvs);
     }
     strncpy((char *)wifi_cfg.sta.ssid, ssid, sizeof(wifi_cfg.sta.ssid));
@@ -240,9 +240,24 @@ static bool relay_uri_valid(const char *u)
     if (strncmp(u, "ws://", 5) != 0 && strncmp(u, "wss://", 6) != 0) return false;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)u[i];
-        if (c <= 0x20 || c == '"' || c == '\\' || c == '<' || c == '>') return false;
+        if (c <= 0x20 || c == '"' || c == '\'' || c == '\\' || c == '<' || c == '>') return false;
     }
     return true;
+}
+
+/* 一段文本的报告全部发完后 → 回执给网页（网页按 ack 节流，不再盲等固定时间） */
+static void send_text_ack(void)
+{
+    ws_send_text("{\"type\":\"text_ack\"}");
+}
+
+/* 延迟重启：不在 WS 事件回调里阻塞 600ms（原来直接 vTaskDelay 后 esp_restart） */
+static void delayed_restart_task(void *arg)
+{
+    vTaskDelay(pdMS_TO_TICKS(300));   /* 让 ack 先出队发送 */
+    tud_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(300));
+    esp_restart();
 }
 
 /* ── WS 消息处理 ── */
@@ -268,7 +283,7 @@ static void on_text(const char *msg)
     } else if (strcmp(t, "hid_uac") == 0) {
         usb_hid_uac_auth();
     } else if (strcmp(t, "text") == 0) {
-        /* 任意文本（含汉字）：经第 3 个 vendor HID 接口送给本机 helper，由它 SendInput(UNICODE) */
+        /* 汉字等任意文本：经第 3 个 vendor HID 接口送给本机 helper，由它 SendInput(UNICODE) */
         cJSON *txt = cJSON_GetObjectItem(root, "text");
         if (txt && txt->valuestring) usb_hid_send_text(txt->valuestring);
     } else if (strcmp(t, "hid_mouse") == 0) {
@@ -321,10 +336,7 @@ static void on_text(const char *msg)
                 nvs_close(nvs);
             }
             ESP_LOGW(TAG, "WiFi config updated, restarting...");
-            vTaskDelay(pdMS_TO_TICKS(300));
-            tud_disconnect();
-            vTaskDelay(pdMS_TO_TICKS(300));
-            esp_restart();
+            xTaskCreate(delayed_restart_task, "restart", 2048, NULL, 5, NULL);
         }
     } else if (strcmp(t, "token_config") == 0) {
         cJSON *tk = cJSON_GetObjectItem(root, "token");
@@ -360,10 +372,7 @@ static void on_text(const char *msg)
             } else {
                 ESP_LOGW(TAG, "relay uri updated: %s, restarting...", url);
                 ws_send_text("{\"type\":\"relay_ack\",\"status\":\"ok\"}");
-                vTaskDelay(pdMS_TO_TICKS(300));
-                tud_disconnect();
-                vTaskDelay(pdMS_TO_TICKS(300));
-                esp_restart();
+                xTaskCreate(delayed_restart_task, "restart", 2048, NULL, 5, NULL);
             }
         }
     }
@@ -433,6 +442,7 @@ void app_main(void)
 
     /* USB HID 键鼠 */
     usb_hid_init();
+    usb_hid_set_text_done_cb(send_text_ack);
 
     /* WiFi + WS */
     wifi_init();

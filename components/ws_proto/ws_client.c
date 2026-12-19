@@ -82,8 +82,12 @@ static void ws_send_task(void *arg)
         send_item_t *item = NULL;
         if (xQueueReceive(send_queue, &item, pdMS_TO_TICKS(50)) != pdTRUE)
             continue;
-        if (ws_connected)
-            esp_websocket_client_send_text(client, item->data, item->len, pdMS_TO_TICKS(100));
+        if (ws_connected) {
+            int r = esp_websocket_client_send_text(client, item->data, item->len, pdMS_TO_TICKS(100));
+            if (r < 0) ESP_LOGW(TAG, "send_text failed (%d), len=%d", r, (int)item->len);
+        } else {
+            ESP_LOGW(TAG, "not connected, drop outbound msg len=%d", (int)item->len);
+        }
         free(item);
     }
     send_item_t *drain;
@@ -125,18 +129,27 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
         if (cb_on_disconnect) cb_on_disconnect(data->close_status_code);
         break;
 
-    case WEBSOCKET_EVENT_DATA:
+    case WEBSOCKET_EVENT_DATA: {
         s_last_rx_ms = (uint32_t)(esp_timer_get_time() / 1000);
-        if (data->op_code == 1 && cb_on_text) {
-            char *text = strndup(data->data_ptr, data->data_len);
-            if (text) {
-                if (strstr(text, "\"register_ack\""))
-                    ws_registered = true;
-                cb_on_text(text);
-                free(text);
-            }
-        }
+        if (data->op_code != 1 || !cb_on_text) break;
+        /* 消息超过 buffer_size 时会被拆成多次 DATA 事件（payload_offset / payload_len）。
+         * 旧代码把每段都当完整消息 → 半截 JSON。现在按 offset 拼接，收满 payload_len 才解析。 */
+        static char rxbuf[4096];
+        static int rxlen = 0;
+        int off = data->payload_offset;
+        int n = data->data_len;
+        if (off == 0) rxlen = 0;
+        if (off != rxlen || n < 0 || rxlen + n >= (int)sizeof(rxbuf)) { rxlen = 0; break; }
+        memcpy(rxbuf + rxlen, data->data_ptr, n);
+        rxlen += n;
+        if (rxlen < data->payload_len) break;   /* 还有后续分片 */
+        rxbuf[rxlen] = '\0';
+        rxlen = 0;
+        if (strstr(rxbuf, "\"register_ack\""))
+            ws_registered = true;
+        cb_on_text(rxbuf);
         break;
+    }
 
     default:
         break;
