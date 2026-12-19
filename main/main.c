@@ -262,6 +262,184 @@ static void delayed_restart_task(void *arg)
 
 /* ── WS 消息处理 ── */
 #define MAX_WS_TEXT 3000
+/* ── WS 命令处理：表驱动（每条命令一个 handler，新命令只需在 CMDS 里加一行） ── */
+static void cmd_register_ack(cJSON *root)
+{
+    (void)root;
+    ESP_LOGI(TAG, "Registered with server");
+}
+
+static void cmd_hid_key(cJSON *root)
+{
+    cJSON *k = cJSON_GetObjectItem(root, "key");
+    if (k && k->valuestring && !usb_hid_press_name(k->valuestring))
+        ESP_LOGW(TAG, "hid_key rejected: %.20s", k->valuestring);
+}
+
+static void cmd_hid_uac(cJSON *root)
+{
+    (void)root;
+    usb_hid_uac_auth();
+}
+
+static void cmd_text(cJSON *root)
+{
+    /* 汉字等任意文本：经第 3 个 vendor HID 接口送给本机 helper，由它 SendInput(UNICODE) */
+    cJSON *txt = cJSON_GetObjectItem(root, "text");
+    if (txt && txt->valuestring) usb_hid_send_text(txt->valuestring);
+}
+
+static void cmd_hid_mouse(cJSON *root)
+{
+    cJSON *btn = cJSON_GetObjectItem(root, "btn");
+    cJSON *x = cJSON_GetObjectItem(root, "x");
+    cJSON *y = cJSON_GetObjectItem(root, "y");
+    cJSON *w = cJSON_GetObjectItem(root, "w");
+    cJSON *hold = cJSON_GetObjectItem(root, "hold");
+    int ix = x ? x->valueint : 0;
+    int iy = y ? y->valueint : 0;
+    int iw = w ? w->valueint : 0;
+    int ih = hold ? hold->valueint : 0;
+    /* 钳制到 int8 有效范围，防异常值截断成负方向 */
+    if (ix > 127) ix = 127;
+    if (ix < -127) ix = -127;
+    if (iy > 127) iy = 127;
+    if (iy < -127) iy = -127;
+    if (iw > 127) iw = 127;
+    if (iw < -127) iw = -127;
+    if (ih < 0 || ih > 2) ih = 0;   /* 只认 0=普通 / 1=按住 / 2=释放 */
+    usb_hid_mouse_report(btn ? btn->valueint : 0, (int8_t)ix, (int8_t)iy, (int8_t)iw, (uint8_t)ih);
+}
+
+static void cmd_ota(cJSON *root)
+{
+    cJSON *u = cJSON_GetObjectItem(root, "url");
+    if (u && u->valuestring && strlen(u->valuestring) < 512 && ota_start(u->valuestring))
+        ws_send_text("{\"type\":\"ota\",\"status\":\"started\"}");
+}
+
+static void cmd_pwr(cJSON *root)
+{
+    (void)root;
+    ESP_LOGW(TAG, "Power button trigger");
+    ws_send_text("{\"type\":\"pwr_ack\",\"status\":\"ok\"}");
+    pwr_rst_trigger(PWR_GPIO, PWR_HOLD_MS);
+}
+
+static void cmd_rst(cJSON *root)
+{
+    (void)root;
+    ESP_LOGW(TAG, "Reset button trigger");
+    ws_send_text("{\"type\":\"rst_ack\",\"status\":\"ok\"}");
+    pwr_rst_trigger(RST_GPIO, RST_HOLD_MS);
+}
+
+static void cmd_shutdown(cJSON *root)
+{
+    (void)root;
+    ESP_LOGW(TAG, "Force shutdown (hold PWR %dms)", PWR_FORCE_MS);
+    ws_send_text("{\"type\":\"shutdown_ack\",\"status\":\"ok\"}");
+    pwr_rst_trigger(PWR_GPIO, PWR_FORCE_MS);
+}
+
+static void cmd_wifi_config(cJSON *root)
+{
+    cJSON *s = cJSON_GetObjectItem(root, "ssid");
+    cJSON *p = cJSON_GetObjectItem(root, "pass");
+    const char *ssid = (s && s->valuestring) ? s->valuestring : "";
+    const char *pass = (p && p->valuestring) ? p->valuestring : "";
+    size_t sl = strlen(ssid), pl = strlen(pass);
+    /* 超长/空 SSID 直接拒（旧代码 snprintf 截断后照样存 → 存进去的是残缺配置） */
+    if (sl == 0 || sl > 32 || pl > 64) {
+        ESP_LOGW(TAG, "wifi_config rejected: ssid_len=%d pass_len=%d", (int)sl, (int)pl);
+        return;
+    }
+    nvs_handle_t nvs;
+    if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
+        nvs_set_str(nvs, "ssid", ssid);
+        nvs_set_str(nvs, "pass", pass);
+        nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    ESP_LOGW(TAG, "WiFi config updated, restarting...");
+    xTaskCreate(delayed_restart_task, "restart", 2048, NULL, 5, NULL);
+}
+
+/* token 会被拼进 register JSON：不能有引号/反斜杠/控制字符，长度 < 80（send_register 的缓冲） */
+static bool token_ok(const char *t)
+{
+    size_t n = strlen(t);
+    if (n < 1 || n > 79) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)t[i];
+        if (c <= 0x20 || c == '"' || c == '\\') return false;
+    }
+    return true;
+}
+
+static void cmd_token_config(cJSON *root)
+{
+    cJSON *tk = cJSON_GetObjectItem(root, "token");
+    const char *t = (tk && tk->valuestring) ? tk->valuestring : "";
+    if (!t[0]) { ws_send_text("{\"type\":\"token_ack\",\"status\":\"empty\"}"); return; }
+    if (!token_ok(t)) { ws_send_text("{\"type\":\"token_ack\",\"status\":\"invalid\"}"); return; }
+    nvs_handle_t nvs;
+    esp_err_t err = ESP_FAIL;
+    if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
+        err = nvs_set_str(nvs, "token", t);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "token save failed: %s", esp_err_to_name(err));
+        ws_send_text("{\"type\":\"token_ack\",\"status\":\"save_failed\"}");
+        return;
+    }
+    ESP_LOGW(TAG, "token updated in NVS");
+    ws_send_text("{\"type\":\"token_ack\",\"status\":\"ok\"}");
+    ws_client_force_close();  /* 强制重连，用新 token 重新注册 */
+}
+
+static void cmd_relay_config(cJSON *root)
+{
+    cJSON *u = cJSON_GetObjectItem(root, "url");
+    const char *url = (u && u->valuestring) ? u->valuestring : "";
+    if (!relay_uri_valid(url)) {
+        ws_send_text("{\"type\":\"relay_ack\",\"status\":\"invalid\"}");
+        return;
+    }
+    esp_err_t err = ESP_FAIL;
+    nvs_handle_t nvs;
+    if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
+        err = nvs_set_str(nvs, "relay_uri", url);
+        if (err == ESP_OK) err = nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "relay_uri save failed: %s", esp_err_to_name(err));
+        ws_send_text("{\"type\":\"relay_ack\",\"status\":\"save_failed\"}");
+    } else {
+        ESP_LOGW(TAG, "relay uri updated: %s, restarting...", url);
+        ws_send_text("{\"type\":\"relay_ack\",\"status\":\"ok\"}");
+        xTaskCreate(delayed_restart_task, "restart", 2048, NULL, 5, NULL);
+    }
+}
+
+static const struct { const char *type; void (*fn)(cJSON *root); } CMDS[] = {
+    {"register_ack", cmd_register_ack},
+    {"hid_key", cmd_hid_key},
+    {"hid_uac", cmd_hid_uac},
+    {"text", cmd_text},
+    {"hid_mouse", cmd_hid_mouse},
+    {"ota", cmd_ota},
+    {"pwr", cmd_pwr},
+    {"rst", cmd_rst},
+    {"shutdown", cmd_shutdown},
+    {"wifi_config", cmd_wifi_config},
+    {"token_config", cmd_token_config},
+    {"relay_config", cmd_relay_config},
+};
+
 static void on_text(const char *msg)
 {
     if (!msg) return;
@@ -273,109 +451,14 @@ static void on_text(const char *msg)
     if (!root) { ESP_LOGW(TAG, "bad json: %.60s", msg); return; }
     cJSON *type = cJSON_GetObjectItem(root, "type");
     const char *t = (type && type->valuestring) ? type->valuestring : "";
-
-    if (strcmp(t, "register_ack") == 0) {
-        ESP_LOGI(TAG, "Registered with server");
-    } else if (strcmp(t, "hid_key") == 0) {
-        cJSON *k = cJSON_GetObjectItem(root, "key");
-        if (k && k->valuestring)
-            usb_hid_press_name(k->valuestring);
-    } else if (strcmp(t, "hid_uac") == 0) {
-        usb_hid_uac_auth();
-    } else if (strcmp(t, "text") == 0) {
-        /* 汉字等任意文本：经第 3 个 vendor HID 接口送给本机 helper，由它 SendInput(UNICODE) */
-        cJSON *txt = cJSON_GetObjectItem(root, "text");
-        if (txt && txt->valuestring) usb_hid_send_text(txt->valuestring);
-    } else if (strcmp(t, "hid_mouse") == 0) {
-        cJSON *btn = cJSON_GetObjectItem(root, "btn");
-        cJSON *x = cJSON_GetObjectItem(root, "x");
-        cJSON *y = cJSON_GetObjectItem(root, "y");
-        cJSON *w = cJSON_GetObjectItem(root, "w");
-        cJSON *hold = cJSON_GetObjectItem(root, "hold");
-        int ix = x ? x->valueint : 0;
-        int iy = y ? y->valueint : 0;
-        int iw = w ? w->valueint : 0;
-        /* 钳制到 int8 有效范围，防异常值截断成负方向 */
-        if (ix > 127) ix = 127;
-        if (ix < -127) ix = -127;
-        if (iy > 127) iy = 127;
-        if (iy < -127) iy = -127;
-        if (iw > 127) iw = 127;
-        if (iw < -127) iw = -127;
-        usb_hid_mouse_report(btn ? btn->valueint : 0,
-                             (int8_t)ix, (int8_t)iy, (int8_t)iw,
-                             hold ? hold->valueint : 0);
-    } else if (strcmp(t, "ota") == 0) {
-        cJSON *u = cJSON_GetObjectItem(root, "url");
-        if (u && u->valuestring && strlen(u->valuestring) < 512 && ota_start(u->valuestring))
-            ws_send_text("{\"type\":\"ota\",\"status\":\"started\"}");
-    } else if (strcmp(t, "pwr") == 0) {
-        ESP_LOGW(TAG, "Power button trigger");
-        ws_send_text("{\"type\":\"pwr_ack\",\"status\":\"ok\"}");
-        pwr_rst_trigger(PWR_GPIO, PWR_HOLD_MS);
-    } else if (strcmp(t, "rst") == 0) {
-        ESP_LOGW(TAG, "Reset button trigger");
-        ws_send_text("{\"type\":\"rst_ack\",\"status\":\"ok\"}");
-        pwr_rst_trigger(RST_GPIO, RST_HOLD_MS);
-    } else if (strcmp(t, "shutdown") == 0) {
-        ESP_LOGW(TAG, "Force shutdown (hold PWR %dms)", PWR_FORCE_MS);
-        ws_send_text("{\"type\":\"shutdown_ack\",\"status\":\"ok\"}");
-        pwr_rst_trigger(PWR_GPIO, PWR_FORCE_MS);
-    } else if (strcmp(t, "wifi_config") == 0) {
-        cJSON *s = cJSON_GetObjectItem(root, "ssid");
-        cJSON *p = cJSON_GetObjectItem(root, "pass");
-        char ssid[33] = {0}, pass[65] = {0};
-        if (s && s->valuestring) snprintf(ssid, sizeof(ssid), "%s", s->valuestring);
-        if (p && p->valuestring) snprintf(pass, sizeof(pass), "%s", p->valuestring);
-        if (ssid[0]) {
-            nvs_handle_t nvs;
-            if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
-                nvs_set_str(nvs, "ssid", ssid);
-                nvs_set_str(nvs, "pass", pass);
-                nvs_commit(nvs);
-                nvs_close(nvs);
-            }
-            ESP_LOGW(TAG, "WiFi config updated, restarting...");
-            xTaskCreate(delayed_restart_task, "restart", 2048, NULL, 5, NULL);
-        }
-    } else if (strcmp(t, "token_config") == 0) {
-        cJSON *tk = cJSON_GetObjectItem(root, "token");
-        if (tk && tk->valuestring && tk->valuestring[0]) {
-            nvs_handle_t nvs;
-            if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
-                nvs_set_str(nvs, "token", tk->valuestring);
-                nvs_commit(nvs);
-                nvs_close(nvs);
-                ESP_LOGW(TAG, "token updated in NVS");
-            }
-            ws_send_text("{\"type\":\"token_ack\",\"status\":\"ok\"}");
-            ws_client_force_close();  /* 强制重连，用新 token 重新注册 */
-        } else {
-            ws_send_text("{\"type\":\"token_ack\",\"status\":\"empty\"}");
-        }
-    } else if (strcmp(t, "relay_config") == 0) {
-        cJSON *u = cJSON_GetObjectItem(root, "url");
-        const char *url = (u && u->valuestring) ? u->valuestring : "";
-        if (!relay_uri_valid(url)) {
-            ws_send_text("{\"type\":\"relay_ack\",\"status\":\"invalid\"}");
-        } else {
-            esp_err_t err = ESP_FAIL;
-            nvs_handle_t nvs;
-            if (nvs_open("wifi", NVS_READWRITE, &nvs) == ESP_OK) {
-                err = nvs_set_str(nvs, "relay_uri", url);
-                if (err == ESP_OK) err = nvs_commit(nvs);
-                nvs_close(nvs);
-            }
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "relay_uri save failed: %s", esp_err_to_name(err));
-                ws_send_text("{\"type\":\"relay_ack\",\"status\":\"save_failed\"}");
-            } else {
-                ESP_LOGW(TAG, "relay uri updated: %s, restarting...", url);
-                ws_send_text("{\"type\":\"relay_ack\",\"status\":\"ok\"}");
-                xTaskCreate(delayed_restart_task, "restart", 2048, NULL, 5, NULL);
-            }
+    for (size_t i = 0; i < sizeof(CMDS) / sizeof(CMDS[0]); i++) {
+        if (strcmp(t, CMDS[i].type) == 0) {
+            CMDS[i].fn(root);
+            cJSON_Delete(root);
+            return;
         }
     }
+    ESP_LOGD(TAG, "unknown ws command: %.24s", t);
     cJSON_Delete(root);
 }
 
