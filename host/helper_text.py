@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """esp-macro 本机文本助手（Windows）
 
-读取 ESP32 的第 3 个 vendor HID 接口（usage page 0xFF00）送来的 UTF-8 文本，
+读取所有 ESP32 的 vendor HID 接口（usage page 0xFF00）送来的 UTF-8 文本，
 用 SendInput(KEYEVENTF_UNICODE) 精确输出到当前焦点窗口（不经过输入法/键盘布局）。
+
+**多设备**：每台 ESP 一个专用读线程（hidapi 一个设备一个句柄）；热插拔每秒重新枚举；
+多台同时来文本时用锁串行化 SendInput（不交错）。
 
 报告格式（64 字节）：[0]=flags(bit0=start, bit1=end) [1]=seq [2]=len(<=61) [3..]=UTF-8 字节
 需要：python + hidapi（pip install hidapi）。无需联网。
@@ -11,17 +14,19 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import sys
+import threading
 import time
 from datetime import datetime
 
 import hid
 
 VID = 0x303A
-PID = 0x4008
 USAGE_PAGE = 0xFF00
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "helper_text.log")
+
+_send_lock = threading.Lock()   # 多台设备同时来文本时串行 SendInput
 
 
 def log(msg):
@@ -75,7 +80,7 @@ KEYEVENTF_UNICODE = 0x0004
 
 def send_unicode(text):
     """把文本作为 Unicode 按键事件注入（每个 UTF-16 码元一次 down + up）。
-    返回 (sent, total)。"""
+    返回 (sent, total)。调用者需持有 _send_lock。"""
     raw = text.encode("utf-16-le", "surrogatepass")
     events = []
     for i in range(0, len(raw), 2):
@@ -97,16 +102,79 @@ def send_unicode(text):
     return sent, len(events)
 
 
-# ---------------- HID reading ----------------
-def find_text_interface():
+# ---------------- HID reading（多设备） ----------------
+def find_text_interfaces():
+    """所有 VID=303A 且 usage_page=0xFF00 的接口（每台 ESP 一个）。"""
+    out = []
     try:
-        # 不写死 PID：接口数变化时 ESP-IDF 自动生成的 PID 会变（0x4008 → 0x400c）
         for d in hid.enumerate():
             if d.get("vendor_id") == VID and d.get("usage_page") == USAGE_PAGE:
-                return d
+                out.append(d)
     except Exception as e:  # hidapi 枚举异常
         log(f"enumerate error: {e}")
-    return None
+    return out
+
+
+def path_tag(path):
+    """给日志用的短标签：接口 + 实例号（两台是不同实例）。"""
+    try:
+        s = path.decode("utf-8", "replace") if isinstance(path, (bytes, bytearray)) else str(path)
+        parts = s.split("#")
+        iface = parts[1] if len(parts) > 1 else ""
+        inst = parts[2] if len(parts) > 2 else ""
+        return f"{iface} {inst}"
+    except Exception:
+        return str(path)[:60]
+
+
+def reader_loop(info):
+    """一个接口一个线程：读 64 字节报告，拼文本，SendInput。"""
+    path = info["path"]
+    tag = path_tag(path)
+    dev = hid.device()
+    try:
+        dev.open_path(path)
+    except Exception as e:
+        log(f"open failed [{tag}]: {e}")
+        return
+    log(f"interface opened [{tag}]")
+    buf = bytearray()
+    last_enum = time.time()
+    try:
+        while True:
+            try:
+                data = dev.read(64, 1000)
+            except OSError:
+                break
+            if not data:
+                # 拔掉后 read 可能只超时：每 2s 确认设备还在不在
+                if time.time() - last_enum > 2:
+                    last_enum = time.time()
+                    if path not in {d.get("path") for d in find_text_interfaces()}:
+                        break
+                continue
+            if len(data) < 3:
+                continue
+            flags, seq, ln = data[0], data[1], data[2]
+            ln = min(ln, len(data) - 3, 61)
+            if flags & 0x01:
+                buf = bytearray()
+            buf += bytes(data[3:3 + ln])
+            if flags & 0x02:
+                text = buf.decode("utf-8", "replace")
+                buf.clear()
+                if text:
+                    with _send_lock:
+                        sent, total = send_unicode(text)
+                    log(f"text len={len(text)} events={sent}/{total} [{tag}]")
+    except Exception as e:
+        log(f"read error [{tag}]: {e}")
+    finally:
+        try:
+            dev.close()
+        except Exception:
+            pass
+        log(f"interface closed [{tag}]")
 
 
 def run():
@@ -121,56 +189,33 @@ def run():
     except Exception:
         admin = False
     log(f"helper start admin={admin}")
+
+    workers = {}   # path -> Thread
+    last_count = -1
     while True:
-        info = find_text_interface()
-        if not info:
-            time.sleep(0.5)
-            continue
-        dev = hid.device()
-        try:
-            dev.open_path(info["path"])
-        except Exception as e:
-            log(f"open failed: {e}")
-            time.sleep(1)
-            continue
-        log("interface opened")
-        buf = bytearray()
-        dead = False
-        try:
-            while not dead:
-                try:
-                    data = dev.read(64, 1000)
-                except OSError:
-                    dead = True
-                    break
-                if not data:
-                    continue
-                if len(data) < 3:
-                    continue
-                flags, seq, ln = data[0], data[1], data[2]
-                ln = min(ln, len(data) - 3, 61)
-                if flags & 0x01:
-                    buf = bytearray()
-                buf += bytes(data[3:3 + ln])
-                if flags & 0x02:
-                    text = buf.decode("utf-8", "replace")
-                    buf.clear()
-                    if text:
-                        sent, total = send_unicode(text)
-                        log(f"text len={len(text)} events={sent}/{total}")
-        except Exception as e:
-            log(f"read error: {e}")
-        finally:
-            try:
-                dev.close()
-            except Exception:
-                pass
-        time.sleep(0.3)
+        ifaces = find_text_interfaces()
+        for p in list(workers):
+            if not workers[p].is_alive():
+                del workers[p]
+        for d in ifaces:
+            p = d["path"]
+            if p in workers:
+                continue
+            t = threading.Thread(target=reader_loop, args=(d,), daemon=True)
+            t.start()
+            workers[p] = t
+        if len(workers) != last_count:
+            log(f"devices={len(workers)}")
+            last_count = len(workers)
+        time.sleep(1)
 
 
 if __name__ == "__main__":
     if "--probe" in sys.argv:
-        info = find_text_interface()
-        print("interface:", {k: info.get(k) for k in ("path", "usage_page", "usage", "interface_number")} if info else None)
+        ifs = find_text_interfaces()
+        print(f"{len(ifs)} text interface(s):")
+        for i in ifs:
+            print(" ", {k: i.get(k) for k in ("path", "usage_page", "usage", "interface_number") if k != "path"},
+                  path_tag(i.get("path")))
         sys.exit(0)
     run()
