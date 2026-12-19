@@ -99,6 +99,8 @@
     <textarea id="typeInput" rows="3" aria-label="自动输入内容"></textarea>
     <div class="row">
       <button id="typeBtn" class="btn btn--primary" type="button">发送</button>
+      <button id="typeModeBtn" class="btn" type="button" aria-pressed="false"
+              title="切换自动输入模式：仅 ASCII（旧键位表） / 混输（中文整串走本机 helper）">输入模式：仅 ASCII</button>
       <p id="typeStatus" class="status spacer" style="margin:0"></p>
     </div>
   </section>
@@ -485,6 +487,27 @@
   // 自动输入分流：纯 ASCII → 原键位表（hid_key，150ms/键）；含任意非 ASCII → 整串走 text
   // （ESP → vendor HID → 本机 helper → SendInput(UNICODE)）。同一串不要混两条路。
   var TYPE_TEXT_CHUNK = 800;   // 每条 text 的 UTF-8 字节上限（固件 MAX_WS_TEXT=3000）
+  // 输入模式（按钮切换，默认 ascii = 过去的自动输入）：
+  //   ascii  —— 只按键位表逐键发（hid_key），非 ASCII 字符跳过并提示；不需要 helper
+  //   helper —— 混输：含任意非 ASCII 的整串走 text（ESP → vendor HID → 本机 helper → SendInput）
+  var TYPE_MODE_KEY = 'macro_type_mode';
+  var typeMode = localStorage.getItem(TYPE_MODE_KEY) === 'helper' ? 'helper' : 'ascii';
+  function renderTypeMode() {
+    var b = $('typeModeBtn');
+    b.textContent = typeMode === 'helper' ? '输入模式：混输 (helper)' : '输入模式：仅 ASCII';
+    b.setAttribute('aria-pressed', typeMode === 'helper' ? 'true' : 'false');
+  }
+  $('typeModeBtn').onclick = function () {
+    if (typeBusy) { setStatus('typeStatus', '正在发送，稍后再切换模式', 'err'); return; }
+    typeMode = typeMode === 'helper' ? 'ascii' : 'helper';
+    localStorage.setItem(TYPE_MODE_KEY, typeMode);
+    renderTypeMode();
+    setStatus('typeStatus', typeMode === 'helper'
+      ? '混输模式：含中文的整串交给本机 helper（SendInput）— 需本机 helper 在运行'
+      : '仅 ASCII 模式：按旧键位表逐键发，中文/全角字符会被跳过', '');
+  };
+  renderTypeMode();
+
   // 发送互斥：上一串没走完不允许再发（旧代码重入 → 两串键交错）
   var typeBusy = false;
   var textAckCb = null;
@@ -498,7 +521,7 @@
     if (typeBusy) { setStatus('typeStatus', '上一串还在发送中…', 'err'); return; }
     var text = $('typeInput').value;
     if (!text) { setStatus('typeStatus', '请输入内容', 'err'); return; }
-    if (/[^\x00-\x7F]/.test(text)) {
+    if (typeMode === 'helper' && /[^\x00-\x7F]/.test(text)) {
       var parts = splitTextByBytes(text, TYPE_TEXT_CHUNK);
       typeBusy = true;
       setStatus('typeStatus', '发送中…（SendInput，' + parts.length + ' 段）', '');
