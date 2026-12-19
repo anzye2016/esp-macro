@@ -272,8 +272,10 @@ static void cmd_register_ack(cJSON *root)
 static void cmd_hid_key(cJSON *root)
 {
     cJSON *k = cJSON_GetObjectItem(root, "key");
-    if (k && k->valuestring && !usb_hid_press_name(k->valuestring))
+    if (k && k->valuestring && !usb_hid_press_name(k->valuestring)) {
         ESP_LOGW(TAG, "hid_key rejected: %.20s", k->valuestring);
+        ws_send_text("{\"type\":\"key_rejected\"}");   /* 队列满/未知键：回执给网页，便于发现丢键 */
+    }
 }
 
 static void cmd_hid_uac(cJSON *root)

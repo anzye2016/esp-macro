@@ -249,7 +249,7 @@
         return;
       }
       setConn('重连中…', 'off');
-      setTimeout(connect, 3000);
+      setTimeout(connect, 1000);
     };
 
     ws.onmessage = function (e) {
@@ -533,7 +533,7 @@
         return;
       }
       send({ type: 'hid_key', key: seq[done++] });
-      setTimeout(next, 70);   // 固件按键保持 50ms + 队列 16；原先 150ms 太保守
+      setTimeout(next, 150);   // E 批实测：50/70ms 节拍会丢键（20ms 保持更糟），恢复 150ms
     })();
   };
 
