@@ -513,9 +513,39 @@
     if (SHIFT_SYM[ch]) return 'shift+' + SHIFT_SYM[ch];
     return TYPE_SYM[ch] || null;
   }
+  // 自动输入分流：纯 ASCII → 原键位表（hid_key，150ms/键）；含任意非 ASCII → 整串走 text
+  // （ESP → vendor HID → 本机 helper → SendInput(UNICODE)）。同一串不要混两条路：
+  // hid_key 每键 50ms、text 到了就注入，两个任务无同步，混用会乱序。
+  var TYPE_TEXT_CHUNK = 800;   // 每条 text 的 UTF-8 字节上限（固件 MAX_WS_TEXT=3000）
+  function utf8Len(s) { return new TextEncoder().encode(s).length; }
+  function splitTextByBytes(s, maxBytes) {
+    var parts = [], cur = '', curB = 0;
+    for (var i = 0; i < s.length; ) {
+      var ch = String.fromCodePoint(s.codePointAt(i));
+      var b = utf8Len(ch);
+      if (cur && curB + b > maxBytes) { parts.push(cur); cur = ''; curB = 0; }
+      cur += ch; curB += b; i += ch.length;
+    }
+    if (cur) parts.push(cur);
+    return parts;
+  }
   $('typeBtn').onclick = function () {
     var text = $('typeInput').value;
     if (!text) { setStatus('typeStatus', '请输入内容', 'err'); return; }
+    if (/[^\x00-\x7F]/.test(text)) {
+      var parts = splitTextByBytes(text, TYPE_TEXT_CHUNK);
+      setStatus('typeStatus', '发送中…（SendInput，' + parts.length + ' 段）', '');
+      var pi = 0;
+      (function nextPart() {
+        if (pi >= parts.length) {
+          setStatus('typeStatus', '已发送 ' + text.length + ' 字符（SendInput）', 'ok');
+          return;
+        }
+        send({ type: 'text', text: parts[pi++] });
+        setTimeout(nextPart, 500);
+      })();
+      return;
+    }
     var seq = [], invalid = [];
     for (var i = 0; i < text.length; i++) {
       var k = typeChar(text[i]);

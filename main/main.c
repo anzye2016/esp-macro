@@ -246,7 +246,7 @@ static bool relay_uri_valid(const char *u)
 }
 
 /* ── WS 消息处理 ── */
-#define MAX_WS_TEXT 1024
+#define MAX_WS_TEXT 3000
 static void on_text(const char *msg)
 {
     if (!msg) return;

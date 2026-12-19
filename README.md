@@ -103,7 +103,7 @@ ESP32 GND  ──────────► 光耦② LED负极      光耦② 
 64 字节 IN 报告）：relay 下行 `{"type":"text","device":"esp32_x","text":"你好"}` → ESP 切片发送 →
 目标机上的 `host/helper_text.py` 读出拼好，用 `SendInput(KEYEVENTF_UNICODE)` 精确注入（不依赖输入法、
 不抢剪贴板、无需联网）。运行环境：Windows + Python 3 + `pip install hidapi`，`pythonw host/helper_text.py`。
-限制：UAC/锁屏（安全桌面）进不去；目标窗口需在前台；普通权限打不进管理员窗口（UIPI）；单条约 300 汉字。
+限制：UAC/锁屏（安全桌面）进不去；目标窗口需在前台；普通权限打不进管理员窗口（UIPI）；单条约 1000 汉字（MAX_WS_TEXT=3000）；网页「自动输入」含非 ASCII 时整串走 text（按 800 字节分片），纯 ASCII 仍走键位表。
 ## 开源声明
 
 本项目基于 [MIT License](LICENSE) 开源。
