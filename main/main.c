@@ -267,6 +267,10 @@ static void on_text(const char *msg)
             usb_hid_press_name(k->valuestring);
     } else if (strcmp(t, "hid_uac") == 0) {
         usb_hid_uac_auth();
+    } else if (strcmp(t, "text") == 0) {
+        /* 任意文本（含汉字）：经第 3 个 vendor HID 接口送给本机 helper，由它 SendInput(UNICODE) */
+        cJSON *txt = cJSON_GetObjectItem(root, "text");
+        if (txt && txt->valuestring) usb_hid_send_text(txt->valuestring);
     } else if (strcmp(t, "hid_mouse") == 0) {
         cJSON *btn = cJSON_GetObjectItem(root, "btn");
         cJSON *x = cJSON_GetObjectItem(root, "x");

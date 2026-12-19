@@ -234,7 +234,7 @@ class ClientConn:
                 elif t == "rclick_start" or t == "rclick_stop":
                     # 服务器端连点（浏览器后台计时会被降频，所以计时放在这里）
                     await self._handle_rclick(data)
-                elif t == "hid_key" or t == "hid_uac" or t == "hid_mouse" \
+                elif t == "hid_key" or t == "hid_uac" or t == "hid_mouse" or t == "text" \
                         or t == "pwr" or t == "rst" or t == "shutdown" or t == "ota" \
                         or t == "wifi_config" or t == "token_config" or t == "relay_config":
                     target = data.get("device", "")

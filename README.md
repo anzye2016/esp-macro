@@ -97,6 +97,13 @@ ESP32 GND  ──────────► 光耦② LED负极      光耦② 
 控制台「中继地址」折叠区可以把设备切到任意 `wss://域名/路径/`（公网）或 `ws://IP:端口/`（局域网），
 设备写入 NVS 后重启生效；配网热点页面 `http://192.168.4.1/` 里也有同样的字段，地址写错时用它改回来。
 另外设备启动后 **5 分钟内一次都没连上**、且当前地址不是编译期默认 → 自动回退默认地址并重启，避免写错地址后失联。
+## 文本 / 汉字输入（本机 helper）
+
+键盘 HID 只能发键位码，打不出任意汉字。固件额外暴露第 3 个 vendor HID 接口（usage page `0xFF00`，
+64 字节 IN 报告）：relay 下行 `{"type":"text","device":"esp32_x","text":"你好"}` → ESP 切片发送 →
+目标机上的 `host/helper_text.py` 读出拼好，用 `SendInput(KEYEVENTF_UNICODE)` 精确注入（不依赖输入法、
+不抢剪贴板、无需联网）。运行环境：Windows + Python 3 + `pip install hidapi`，`pythonw host/helper_text.py`。
+限制：UAC/锁屏（安全桌面）进不去；目标窗口需在前台；普通权限打不进管理员窗口（UIPI）；单条约 300 汉字。
 ## 开源声明
 
 本项目基于 [MIT License](LICENSE) 开源。
