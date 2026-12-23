@@ -373,16 +373,29 @@
     ['ctrl', 'win', 'alt', 'space', 'home', 'end', 'pgup', 'pgdn', 'insert', 'del', 'left', 'down', 'right']
   ];
 
-  var DIR_KEYS = { up: 1, down: 1, left: 1, right: 1 };
+  // 长按连发的键：方向键 + 删除类（backspace 退格 / del 删除）
+  var DIR_KEYS = { up: 1, down: 1, left: 1, right: 1, backspace: 1, del: 1 };
   var kDirT = {}, kDirI = {};
 
+  // 把「键 + 当前锁存的修饰键」拼成固件认的 hid_key 名（单击与连发共用）
+  function kbdKeyName(k) {
+    if (k === '~') return 'shift+`';
+    var mods = [];
+    if (modifiers.ctrl) mods.push('ctrl');
+    if (modifiers.alt) mods.push('alt');
+    if (modifiers.shift) mods.push('shift');
+    if (modifiers.win) mods.push('win');
+    if (mods.length) return mods.join('+') + '+' + k;
+    return k;
+  }
+
   function kbdDirDown(dir) {
-    send({ type: 'hid_key', key: dir });
+    send({ type: 'hid_key', key: kbdKeyName(dir) });
     var k = 'kbd:' + dir;
     if (kDirT[k]) return;
     kDirT[k] = setTimeout(function () {
       // 连发节拍 80 -> 50ms：键保持 20ms（已测 30ms 节拍稳）后重调；350ms 起发等按下确认，保留
-      kDirI[k] = setInterval(function () { send({ type: 'hid_key', key: dir }); }, 50);
+      kDirI[k] = setInterval(function () { send({ type: 'hid_key', key: kbdKeyName(dir) }); }, 50);
     }, 350);
   }
   function kbdDirUp(dir) {
@@ -411,14 +424,7 @@
           b.ontouchcancel = function () { kbdDirUp(k); };
         } else {
           b.onclick = function () {
-            var name = k;
-            if (name === '~') name = 'shift+`';
-            var mods = [];
-            if (modifiers.ctrl) mods.push('ctrl');
-            if (modifiers.alt) mods.push('alt');
-            if (modifiers.shift) mods.push('shift');
-            if (modifiers.win) mods.push('win');
-            if (mods.length) name = mods.join('+') + '+' + k;
+            var name = kbdKeyName(k);
             setStatus('kbdStatus', '发送 ' + name, '');
             send({ type: 'hid_key', key: name });
           };
