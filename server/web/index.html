@@ -479,7 +479,7 @@
         return;
       }
       send({ type: 'hid_key', key: keys[n++] });
-      setTimeout(next, n === 1 ? 5000 : 150);
+      setTimeout(next, n === 1 ? 5000 : 50);   // 键保持 20ms 后重测：50ms 留余量
     })();
   };
 
@@ -555,7 +555,7 @@
         return;
       }
       send({ type: 'hid_key', key: seq[done++] });
-      setTimeout(next, 150);   // E 批实测：50/70ms 节拍会丢键（20ms 保持更糟），恢复 150ms
+      setTimeout(next, 30);   // 重试 bug 修复 + 键保持 20ms 后实测：30ms 稳（10ms 会丢）
     })();
   };
 

@@ -226,9 +226,9 @@ static void input_task(void *arg)
         } else {
             uint8_t k[6] = {m.key};
             kbd_report(m.mod, k);
-            /* 保持 50ms：实测 20ms 会偶发丢键（150ms 节拍下 3 次里 2 次丢连续 3~4 个字母），
-             * 20ms 保持 + 50/70ms 节拍也丢。E 批实验结论：键保持不能降，保持 50ms。 */
-            vTaskDelay(pdMS_TO_TICKS(50));
+            /* 保持 20ms（原 50ms）。之前测出"20ms 丢键"是 pdMS_TO_TICKS(1)==0 的重试 bug
+             * 污染的结果（ebe27bd 已修）；重试 bug 修掉后重测。 */
+            vTaskDelay(pdMS_TO_TICKS(20));
             kbd_report(0, zero);
         }
     }
