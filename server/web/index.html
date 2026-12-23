@@ -381,7 +381,8 @@
     var k = 'kbd:' + dir;
     if (kDirT[k]) return;
     kDirT[k] = setTimeout(function () {
-      kDirI[k] = setInterval(function () { send({ type: 'hid_key', key: dir }); }, 80);
+      // 连发节拍 80 -> 50ms：键保持 20ms（已测 30ms 节拍稳）后重调；350ms 起发等按下确认，保留
+      kDirI[k] = setInterval(function () { send({ type: 'hid_key', key: dir }); }, 50);
     }, 350);
   }
   function kbdDirUp(dir) {
@@ -593,7 +594,8 @@
     var k = 'w:' + dir;
     if (wDirT[k]) return;
     wDirT[k] = setTimeout(function () {
-      wDirI[k] = setInterval(function () { wheelDir(dir); }, 80);
+      // 连发节拍 80 -> 50ms（同方向键：键保持 20ms 后重调）
+      wDirI[k] = setInterval(function () { wheelDir(dir); }, 50);
     }, 350);
   }
   function wheelDirUp(dir) {
