@@ -373,8 +373,9 @@
     ['ctrl', 'win', 'alt', 'space', 'home', 'end', 'pgup', 'pgdn', 'insert', 'del', 'left', 'down', 'right']
   ];
 
-  // 长按连发的键：方向键 + 删除类（backspace 退格 / del 删除）
-  var DIR_KEYS = { up: 1, down: 1, left: 1, right: 1, backspace: 1, del: 1 };
+  // 长按连发的键：方向键 + 删除类 + 常用编辑/翻页类（Space PgUp PgDn Home End Tab Enter）
+  var DIR_KEYS = { up: 1, down: 1, left: 1, right: 1, backspace: 1, del: 1,
+                   space: 1, pgup: 1, pgdn: 1, home: 1, end: 1, tab: 1, enter: 1 };
   var kDirT = {}, kDirI = {};
 
   // 把「键 + 当前锁存的修饰键」拼成固件认的 hid_key 名（单击与连发共用）
