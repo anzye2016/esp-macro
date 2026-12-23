@@ -112,28 +112,32 @@ static void wake_host(void)
     tud_remote_wakeup();
     for (int i = 0; i < 50; i++) {
         if (!tud_suspended()) break;
-        vTaskDelay(pdMS_TO_TICKS(1));
+        vTaskDelay(1);   /* 1 tick=10ms；pdMS_TO_TICKS(1) 在 HZ=100 下是 0 */
     }
 }
 
-/* 键盘报告：发送失败(端点忙)时重试直到成功，保证按下/释放都送达 */
+/* 键盘报告：发送失败(端点忙)时重试直到成功，保证按下/释放都送达
+ *
+ * !! vTaskDelay(pdMS_TO_TICKS(1)) 在 CONFIG_FREERTOS_HZ=100 时 == vTaskDelay(0) ==
+ *    只是 yield，几乎不花时间 → 100 次重试瞬间耗完、端点还在 busy 就放弃 → 偶发丢键。
+ *    这里改成真等 1 tick（10ms）。 */
 static void kbd_report(uint8_t mod, const uint8_t *keys)
 {
     int tries = 0;
-    while (!tud_hid_n_keyboard_report(0, 0, mod, keys) && tries++ < 100) {
-        vTaskDelay(pdMS_TO_TICKS(1));
+    while (!tud_hid_n_keyboard_report(0, 0, mod, keys)) {
+        if (++tries > 100) { ESP_LOGW(TAG, "kbd report drop (busy)"); return; }
+        vTaskDelay(1);
     }
-    if (tries > 100) ESP_LOGW(TAG, "kbd report drop (busy)");
 }
 
 /* 鼠标报告：发送失败(端点忙)时重试直到成功 */
 static void mouse_report(uint8_t btn, int8_t x, int8_t y, int8_t w)
 {
     int tries = 0;
-    while (!tud_hid_n_mouse_report(1, 0, btn, x, y, w, 0) && tries++ < 100) {
-        vTaskDelay(pdMS_TO_TICKS(1));
+    while (!tud_hid_n_mouse_report(1, 0, btn, x, y, w, 0)) {
+        if (++tries > 100) { ESP_LOGW(TAG, "mouse report drop (busy)"); return; }
+        vTaskDelay(1);
     }
-    if (tries > 100) ESP_LOGW(TAG, "mouse report drop (busy)");
 }
 
 static uint8_t name_to_keycode(const char *name)
@@ -196,10 +200,10 @@ static void input_task(void *arg)
                     buf[2] = (uint8_t)c;
                     memcpy(buf + 3, s + off, c);
                     int tries = 0;
-                    while (!tud_hid_n_report(2, 0, buf, sizeof(buf)) && tries++ < 100) {
-                        vTaskDelay(pdMS_TO_TICKS(1));
+                    while (!tud_hid_n_report(2, 0, buf, sizeof(buf))) {
+                        if (++tries > 100) { ESP_LOGW(TAG, "txt report drop (busy)"); break; }
+                        vTaskDelay(1);   /* 真等 1 tick（10ms），不能 pdMS_TO_TICKS(1)==0 */
                     }
-                    if (tries > 100) ESP_LOGW(TAG, "txt report drop (busy)");
                     off += c;
                 }
             }
