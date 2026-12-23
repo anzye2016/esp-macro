@@ -31,6 +31,7 @@ else:
 LOG = os.path.join(HERE, "helper_text.log")
 
 _send_lock = threading.Lock()   # 多台设备同时来文本时串行 SendInput
+_alive_paths = set()            # 主循环每轮枚举的结果（线程只看这份快照，不再各自枚举）
 
 
 def log(msg):
@@ -151,10 +152,11 @@ def reader_loop(info):
             except OSError:
                 break
             if not data:
-                # 拔掉后 read 可能只超时：每 2s 确认设备还在不在
+                # 拔掉后 read 可能只超时：每 2s 看主循环的共享快照（hid.enumerate 很贵
+                # ~0.4s 墙钟，线程自己枚举会白白烧 CPU）
                 if time.time() - last_enum > 2:
                     last_enum = time.time()
-                    if path not in {d.get("path") for d in find_text_interfaces()}:
+                    if path not in _alive_paths:
                         break
                 continue
             if len(data) < 3:
@@ -182,6 +184,7 @@ def reader_loop(info):
 
 
 def run():
+    global _alive_paths
     # 单实例：命名 mutex 已存在则直接退出（避免登录自启 + 手动启动重复跑）
     k32 = ctypes.windll.kernel32
     h = k32.CreateMutexW(None, False, "esp-macro-text-helper")
@@ -198,6 +201,7 @@ def run():
     last_count = -1
     while True:
         ifaces = find_text_interfaces()
+        _alive_paths = {d["path"] for d in ifaces}
         for p in list(workers):
             if not workers[p].is_alive():
                 del workers[p]
