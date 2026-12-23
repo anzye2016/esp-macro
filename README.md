@@ -102,7 +102,7 @@ ESP32 GND  ──────────► 光耦② LED负极      光耦② 
 键盘 HID 只能发键位码，打不出任意汉字。固件额外暴露第 3 个 vendor HID 接口（usage page `0xFF00`，
 64 字节 IN 报告）：relay 下行 `{"type":"text","device":"esp32_x","text":"你好"}` → ESP 切片发送 →
 目标机上的 `host/helper_text.py` 读出拼好，用 `SendInput(KEYEVENTF_UNICODE)` 精确注入（不依赖输入法、
-不抢剪贴板、无需联网）。运行环境：Windows + Python 3 + `pip install hidapi`，`pythonw host/helper_text.py`。
+不抢剪贴板、无需联网）。**免 Python：直接运行 `host/dist/esp-macro-helper.exe`**（PyInstaller onefile，日志写在 exe 同目录 `helper_text.log`）；也可用 Python 版 `pythonw host/helper_text.py`（需 `pip install hidapi`）。  多设备 / 热插拔自动识别：helper 每秒枚举所有 `VID 0x303A + usage_page 0xFF00` 的接口，每台一个读线程 —— 新 ESP 插上约 1 秒内自动生效，不用预先登记设备名或 MAC。
 限制：UAC/锁屏（安全桌面）进不去；目标窗口需在前台；普通权限打不进管理员窗口（UIPI）；单条约 1000 汉字（MAX_WS_TEXT=3000）；网页「自动输入」含非 ASCII 时整串走 text（按 800 字节分片），纯 ASCII 仍走键位表。
 ## 开源声明
 

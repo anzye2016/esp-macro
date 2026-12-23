@@ -23,7 +23,11 @@ import hid
 VID = 0x303A
 USAGE_PAGE = 0xFF00
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    # PyInstaller onefile: __file__ 在临时解包目录 → 日志要放在 exe 旁边
+    HERE = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "helper_text.log")
 
 _send_lock = threading.Lock()   # 多台设备同时来文本时串行 SendInput

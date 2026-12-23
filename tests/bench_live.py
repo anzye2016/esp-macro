@@ -23,7 +23,7 @@ for line in (ROOT / "server" / ".env").read_text(encoding="utf-8").splitlines():
     if line.startswith("RELAY_TOKEN="):
         TOKEN = line.split("=", 1)[1].strip()
 
-URL = "wss://wxysyn.com/macro/"
+URL = "wss://huinongbz.com/macro/"   # 华东 relay（2026-12-23 起设备连这里）
 DEV = "esp32_d9f248"
 
 
