@@ -269,6 +269,14 @@ select { appearance: none; cursor: pointer; }
 input[type="password"] { font-family: var(--mono); letter-spacing: .04em; }
 .inline-field { flex: 1 1 160px; min-width: 0; }
 
+/* 所有 button 都不可选中：键盘键帽是 JS 动态建的 <button>（没有 .btn 类），
+ * 手机长按会变成选字/弹菜单 → 这里对所有 button 统一禁止 */
+button {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
 /* ---------- 按钮 ---------- */
 .btn {
   font-family: inherit;

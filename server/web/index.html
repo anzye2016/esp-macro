@@ -788,6 +788,11 @@
     if (document.visibilityState === 'hidden') releaseHold();
   });
 
+  // 手机长按按键：禁用浏览器 contextmenu（选字/弹出菜单）
+  document.addEventListener('contextmenu', function (e) {
+    if (e.target && e.target.closest && e.target.closest('button')) e.preventDefault();
+  });
+
   // ── 启动 ──
   setConn('连接中…', 'idle');
   connect();

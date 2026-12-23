@@ -662,6 +662,11 @@ input[type="password"] { font-family: var(--mono); letter-spacing: .04em; }
     }
   } catch (_) {}
 
+  // 手机长按按键：禁用浏览器 contextmenu（选字/弹出菜单）
+  document.addEventListener('contextmenu', function (e) {
+    if (e.target && e.target.closest && e.target.closest('button')) e.preventDefault();
+  });
+
   // 关闭/离开页面时先把按住的按键松开，再断开
   window.addEventListener('pagehide', function () {
     releaseHeld();
