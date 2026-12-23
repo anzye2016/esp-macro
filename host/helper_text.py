@@ -185,8 +185,47 @@ def reader_loop(info):
 
 def run():
     global _alive_paths
-    # 单实例：命名 mutex 已存在则直接退出（避免登录自启 + 手动启动重复跑）
     k32 = ctypes.windll.kernel32
+
+    # 已有实例在跑？先看一眼（不建锁）→ 直接退出，别重复弹 UAC
+    try:
+        k32.OpenMutexW.restype = ctypes.c_void_p
+        k32.OpenMutexW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        ex = k32.OpenMutexW(0x00100000, False, "esp-macro-text-helper")  # SYNCHRONIZE
+        ex_err = k32.GetLastError()
+    except Exception:
+        ex, ex_err = None, 0
+    if ex:
+        k32.CloseHandle(ex)
+        log("already running, exit")
+        return
+    if ex_err == 5:   # ACCESS_DENIED → 多半是已有更高权限的实例在跑
+        log("already running (elevated), exit")
+        return
+
+    # 双击 exe（frozen）且当前不是管理员 → 自动尝试以管理员重开自己（弹 UAC）：
+    #   选「是」→ 提权实例接管，本实例退出
+    #   选「否」/取消 → 继续以普通权限运行（普通窗口能打字；管理员窗口打不进去）
+    # 设环境变量 ESP_MACRO_HELPER_NO_ELEVATE=1 可跳过这次 UAC 直接普通权限跑。
+    if os.name == "nt" and getattr(sys, "frozen", False) and not os.environ.get("ESP_MACRO_HELPER_NO_ELEVATE"):
+        try:
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = True
+        if not is_admin:
+            try:
+                ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, None,
+                                                          os.path.dirname(sys.executable), 1)
+            except Exception as e:
+                log(f"elevate error: {e}")
+                ret = 0
+            if ret > 32:
+                log("elevated instance launched -> exit non-admin instance")
+                return
+            log(f"UAC declined (ret={ret}) -> continue non-admin")
+
+    # 单实例：命名 mutex 已存在则直接退出（避免登录自启 + 手动启动重复跑）
     h = k32.CreateMutexW(None, False, "esp-macro-text-helper")
     if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         log("already running, exit")
